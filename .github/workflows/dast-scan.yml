@@ -1,0 +1,156 @@
+name: Ephemeral DAST Scan (OWASP ZAP -> runtime-layer)
+on:
+  workflow_run:
+    workflows: ["Scheduled Security Scan (SAST, Trivy, Checkov, Scorecard & DefectDojo)"]
+    types:
+      - completed
+  workflow_dispatch:
+
+jobs:
+  ephemeral-dast:
+    name: Ephemeral DAST Validation (node-goat)
+    if: github.event.workflow_run.conclusion == 'success' || github.event_name != 'workflow_run'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Start Target Environment & Auto-Detect HTTP Endpoint
+        id: target
+        env:
+          DAST_TARGET_URL: ${{ secrets.DAST_TARGET_URL }}
+        run: |
+          if [ -n "$DAST_TARGET_URL" ]; then
+            echo "mode=external" >> "$GITHUB_OUTPUT"
+            echo "target_url=$DAST_TARGET_URL" >> "$GITHUB_OUTPUT"
+            echo "docker_net=host" >> "$GITHUB_OUTPUT"
+            echo "target_ready=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          docker network create secops-dast-net
+          echo "docker_net=secops-dast-net" >> "$GITHUB_OUTPUT"
+
+          if [ -f "docker-compose.yml" ] || [ -f "compose.yml" ]; then
+            echo "mode=compose" >> "$GITHUB_OUTPUT"
+            COMPOSE_FILE="docker-compose.yml"
+            [ -f "compose.yml" ] && COMPOSE_FILE="compose.yml"
+            docker compose -f "$COMPOSE_FILE" -p secopsdast up -d --build
+            for cid in $(docker compose -f "$COMPOSE_FILE" -p secopsdast ps -q); do
+              docker network connect secops-dast-net "$cid" 2>/dev/null || true
+            done
+          elif [ -f "Dockerfile" ]; then
+            echo "mode=dockerfile" >> "$GITHUB_OUTPUT"
+            docker build -t local-scan:ci .
+            docker run -d --rm \
+              --name target-app \
+              --network secops-dast-net \
+              -e NODE_ENV=test \
+              local-scan:ci
+          else
+            echo "No DAST_TARGET_URL, docker-compose.yml, or Dockerfile found; skipping DAST."
+            echo "target_ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Probe candidate containers & ports inside secops-dast-net
+          CANDIDATE_HOSTS="target-app $(docker network inspect secops-dast-net -f '{{range .Containers}}{{.Name}} {{end}}')"
+          DETECTED_URL=""
+          for attempt in $(seq 1 24); do
+            for host in $CANDIDATE_HOSTS; do
+              case "$host" in *db*|*mongo*|*mysql*|*maria*|*postgres*|*redis*) continue ;; esac
+              for port in 3000 4000 80 8080 5000 8000 4280; do
+                if docker run --rm --network secops-dast-net curlimages/curl:8.11.1 \
+                  -s -o /dev/null --max-time 2 "http://${host}:${port}/"; then
+                  DETECTED_URL="http://${host}:${port}"
+                  break 3
+                fi
+              done
+            done
+            sleep 5
+          done
+
+          if [ -z "$DETECTED_URL" ]; then
+            echo "Target web endpoint did not become ready within 120s."
+            echo "target_ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Target ready for DAST at: $DETECTED_URL"
+          echo "target_ready=true" >> "$GITHUB_OUTPUT"
+          echo "target_url=$DETECTED_URL" >> "$GITHUB_OUTPUT"
+
+      - name: Run OWASP ZAP Baseline Scan
+        if: steps.target.outputs.target_ready == 'true'
+        env:
+          DAST_AUTH_HEADER: ${{ secrets.DAST_AUTH_HEADER }}
+          DAST_AUTH_COOKIE: ${{ secrets.DAST_AUTH_COOKIE }}
+        run: |
+          mkdir -p zap-wrk
+          chmod 777 zap-wrk
+
+          ZAP_AUTH_ARGS=""
+          if [ -n "$DAST_AUTH_HEADER" ]; then
+            HEADER_NAME=$(echo "$DAST_AUTH_HEADER" | cut -d':' -f1 | xargs)
+            HEADER_VAL=$(echo "$DAST_AUTH_HEADER" | cut -d':' -f2- | xargs)
+            ZAP_AUTH_ARGS="-z \"-config replacer.full_list(0).description=auth_hdr -config replacer.full_list(0).enabled=true -config replacer.full_list(0).matchtype=REQ_HEADER -config replacer.full_list(0).matchstr=${HEADER_NAME} -config replacer.full_list(0).regex=false -config replacer.full_list(0).replacement=${HEADER_VAL}\""
+          elif [ -n "$DAST_AUTH_COOKIE" ]; then
+            ZAP_AUTH_ARGS="-z \"-config replacer.full_list(0).description=auth_cookie -config replacer.full_list(0).enabled=true -config replacer.full_list(0).matchtype=REQ_HEADER -config replacer.full_list(0).matchstr=Cookie -config replacer.full_list(0).regex=false -config replacer.full_list(0).replacement=${DAST_AUTH_COOKIE}\""
+          fi
+
+          cat << 'EOF' > zap-wrk/zap-context.conf
+          EXCLUDE	.*logout.*
+          EXCLUDE	.*signout.*
+          EOF
+
+          eval docker run --rm \
+            --network "${{ steps.target.outputs.docker_net }}" \
+            -v "$(pwd)/zap-wrk:/zap/wrk:rw" \
+            ghcr.io/zaproxy/zaproxy:stable \
+            zap-baseline.py \
+            -t "${{ steps.target.outputs.target_url }}" \
+            -c zap-context.conf \
+            -x zap-report.xml \
+            -J zap-report.json \
+            -m 3 \
+            -I \
+            $ZAP_AUTH_ARGS
+
+      - name: Upload DAST Reports for Pre-Ingestion MCP Scoring
+        if: steps.target.outputs.target_ready == 'true' && hashFiles('zap-wrk/zap-report.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: node-goat-dast-report
+          path: |
+            zap-wrk/zap-report.json
+            zap-wrk/zap-report.xml
+          retention-days: 30
+
+      - name: Import ZAP DAST Findings to DefectDojo (runtime-layer)
+        if: steps.target.outputs.target_ready == 'true' && hashFiles('zap-wrk/zap-report.xml') != ''
+        run: |
+          curl -i --fail-with-body -X POST "${{ secrets.DEFECTDOJO_URL }}/api/v2/reimport-scan/" \
+            -H "Authorization: Token ${{ secrets.DEFECTDOJO_TOKEN }}" \
+            -F "scan_type=ZAP Scan" \
+            -F "test_title=OWASP ZAP DAST" \
+            -F "service=runtime-layer" \
+            -F "tags=dast,zap" \
+            -F "minimum_severity=Low" \
+            -F "file=@zap-wrk/zap-report.xml" \
+            -F "product_name=node-goat" \
+            -F "product_type_name=GitHub Repositories" \
+            -F "engagement_name=Scheduled CI Scans" \
+            -F "auto_create_context=true" \
+            -F "close_old_findings=true"
+
+      - name: Tear Down Ephemeral Containers & Network
+        if: always()
+        run: |
+          docker rm -f target-app 2>/dev/null || true
+          [ -f "docker-compose.yml" ] && docker compose -f docker-compose.yml -p secopsdast down -v 2>/dev/null || true
+          [ -f "compose.yml" ] && docker compose -f compose.yml -p secopsdast down -v 2>/dev/null || true
+          docker network rm secops-dast-net 2>/dev/null || true
