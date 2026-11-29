@@ -8,7 +8,7 @@ on:
 
 jobs:
   ephemeral-dast:
-    name: Ephemeral DAST Validation (node-goat)
+    name: Isolated Ephemeral DAST (node-goat)
     if: github.event.workflow_run.conclusion == 'success' || github.event_name != 'workflow_run'
     runs-on: ubuntu-latest
     permissions:
@@ -19,7 +19,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Start Target Environment & Auto-Detect HTTP Endpoint
+      - name: Start Target Environment in Zero-Egress Isolated Network
         id: target
         env:
           DAST_TARGET_URL: ${{ secrets.DAST_TARGET_URL }}
@@ -32,7 +32,8 @@ jobs:
             exit 0
           fi
 
-          docker network create secops-dast-net
+          # --internal prevents ANY outbound internet traffic from target or scanner containers
+          docker network create --internal secops-dast-net
           echo "docker_net=secops-dast-net" >> "$GITHUB_OUTPUT"
 
           if [ -f "docker-compose.yml" ] || [ -f "compose.yml" ]; then
@@ -57,7 +58,6 @@ jobs:
             exit 0
           fi
 
-          # Probe candidate containers & ports inside secops-dast-net
           CANDIDATE_HOSTS="target-app $(docker network inspect secops-dast-net -f '{{range .Containers}}{{.Name}} {{end}}')"
           DETECTED_URL=""
           for attempt in $(seq 1 24); do
@@ -80,45 +80,66 @@ jobs:
             exit 0
           fi
 
-          echo "Target ready for DAST at: $DETECTED_URL"
+          echo "Target ready inside isolated zero-egress network at: $DETECTED_URL"
           echo "target_ready=true" >> "$GITHUB_OUTPUT"
           echo "target_url=$DETECTED_URL" >> "$GITHUB_OUTPUT"
 
-      - name: Run OWASP ZAP Baseline Scan
+      - name: Run OWASP ZAP Scan (Active on Ephemeral Containers, Passive on External URLs)
         if: steps.target.outputs.target_ready == 'true'
         env:
           DAST_AUTH_HEADER: ${{ secrets.DAST_AUTH_HEADER }}
           DAST_AUTH_COOKIE: ${{ secrets.DAST_AUTH_COOKIE }}
+          TARGET_MODE: ${{ steps.target.outputs.mode }}
+          CONFIGURED_MODE: active
         run: |
           mkdir -p zap-wrk
           chmod 777 zap-wrk
 
-          ZAP_AUTH_ARGS=""
+          # Disable outbound update/telemetry checks (-silent) + optional session auth headers
+          ZAP_EXTRA_OPTS="-silent"
           if [ -n "$DAST_AUTH_HEADER" ]; then
             HEADER_NAME=$(echo "$DAST_AUTH_HEADER" | cut -d':' -f1 | xargs)
             HEADER_VAL=$(echo "$DAST_AUTH_HEADER" | cut -d':' -f2- | xargs)
-            ZAP_AUTH_ARGS="-z \"-config replacer.full_list(0).description=auth_hdr -config replacer.full_list(0).enabled=true -config replacer.full_list(0).matchtype=REQ_HEADER -config replacer.full_list(0).matchstr=${HEADER_NAME} -config replacer.full_list(0).regex=false -config replacer.full_list(0).replacement=${HEADER_VAL}\""
+            ZAP_EXTRA_OPTS="$ZAP_EXTRA_OPTS -config replacer.full_list(0).description=auth_hdr -config replacer.full_list(0).enabled=true -config replacer.full_list(0).matchtype=REQ_HEADER -config replacer.full_list(0).matchstr=${HEADER_NAME} -config replacer.full_list(0).regex=false -config replacer.full_list(0).replacement=${HEADER_VAL}"
           elif [ -n "$DAST_AUTH_COOKIE" ]; then
-            ZAP_AUTH_ARGS="-z \"-config replacer.full_list(0).description=auth_cookie -config replacer.full_list(0).enabled=true -config replacer.full_list(0).matchtype=REQ_HEADER -config replacer.full_list(0).matchstr=Cookie -config replacer.full_list(0).regex=false -config replacer.full_list(0).replacement=${DAST_AUTH_COOKIE}\""
+            ZAP_EXTRA_OPTS="$ZAP_EXTRA_OPTS -config replacer.full_list(0).description=auth_cookie -config replacer.full_list(0).enabled=true -config replacer.full_list(0).matchtype=REQ_HEADER -config replacer.full_list(0).matchstr=Cookie -config replacer.full_list(0).regex=false -config replacer.full_list(0).replacement=${DAST_AUTH_COOKIE}"
           fi
 
-          cat << 'EOF' > zap-wrk/zap-context.conf
-          EXCLUDE	.*logout.*
-          EXCLUDE	.*signout.*
-          EOF
+          # ZAP packaged scan config requires 3 tab-separated columns: <rule_id>	OUTOFSCOPE	<regex>
+          printf "0\tOUTOFSCOPE\t.*logout.*\n0\tOUTOFSCOPE\t.*signout.*\n" > zap-wrk/zap-context.conf
 
-          eval docker run --rm \
-            --network "${{ steps.target.outputs.docker_net }}" \
-            -v "$(pwd)/zap-wrk:/zap/wrk:rw" \
-            ghcr.io/zaproxy/zaproxy:stable \
-            zap-baseline.py \
-            -t "${{ steps.target.outputs.target_url }}" \
-            -c zap-context.conf \
-            -x zap-report.xml \
-            -J zap-report.json \
-            -m 3 \
-            -I \
-            $ZAP_AUTH_ARGS
+          # Safety guardrail: Active exploit payloads ONLY run on ephemeral CI containers, never external URLs
+          if [ "$CONFIGURED_MODE" = "active" ] && [ "$TARGET_MODE" != "external" ]; then
+            echo "Running OWASP ZAP Active Exploit Scan (zap-full-scan.py + Ajax Spider) inside zero-egress sandbox..."
+            docker run --rm \
+              --network "${{ steps.target.outputs.docker_net }}" \
+              -v "$(pwd)/zap-wrk:/zap/wrk:rw" \
+              ghcr.io/zaproxy/zaproxy:stable \
+              zap-full-scan.py \
+              -t "${{ steps.target.outputs.target_url }}" \
+              -c zap-context.conf \
+              -j \
+              -m 3 \
+              -T 8 \
+              -x zap-report.xml \
+              -J zap-report.json \
+              -I \
+              -z "$ZAP_EXTRA_OPTS"
+          else
+            echo "Running OWASP ZAP Passive Baseline Scan (zap-baseline.py)..."
+            docker run --rm \
+              --network "${{ steps.target.outputs.docker_net }}" \
+              -v "$(pwd)/zap-wrk:/zap/wrk:rw" \
+              ghcr.io/zaproxy/zaproxy:stable \
+              zap-baseline.py \
+              -t "${{ steps.target.outputs.target_url }}" \
+              -c zap-context.conf \
+              -m 3 \
+              -x zap-report.xml \
+              -J zap-report.json \
+              -I \
+              -z "$ZAP_EXTRA_OPTS"
+          fi
 
       - name: Upload DAST Reports for Pre-Ingestion MCP Scoring
         if: steps.target.outputs.target_ready == 'true' && hashFiles('zap-wrk/zap-report.json') != ''
