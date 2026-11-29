@@ -1,7 +1,9 @@
 name: Normalize & Enrich DefectDojo Findings (EPSS, KEV, Offline OSV & Links)
 on:
   workflow_run:
-    workflows: ["Scheduled Security Scan (SAST, Trivy, Checkov, Scorecard & DefectDojo)"]
+    workflows:
+      - "Scheduled Security Scan (SAST, Trivy, Checkov, Scorecard & DefectDojo)"
+      - "Ephemeral DAST Scan (OWASP ZAP -> runtime-layer)"
     types:
       - completed
   workflow_dispatch:
@@ -534,7 +536,10 @@ jobs:
               elif svc_name == "governance-posture":
                   clean_set.add("cicd")
                   clean_set.add("scorecard")
-
+              elif svc_name == "runtime-layer":
+                  clean_set.add("dast")
+                  clean_set.add("zap")
+                
               if eco_name and not is_secret:
                   clean_set.add(eco_name.lower())
               if not is_secret:
@@ -639,6 +644,9 @@ jobs:
                   if "." in cleaned and " " not in cleaned:
                       cleaned = cleaned.split(".")[-1].replace("-", " ").title()
                   clean_title = f"[SAST] {cleaned}"
+              elif svc == "runtime-layer":
+                  cleaned_dast = re.sub(r"^(\[DAST\]\s*)+", "", raw_title, flags=re.IGNORECASE).strip()
+                  clean_title = f"[DAST] {cleaned_dast}"
               elif svc == "iac-cicd-layer":
                   # Keep Checkov's native clear rule titles untouched (strip any prior [IaC / CI-CD] prefix)
                   clean_title = re.sub(r"^(\[IaC / CI-CD\]\s*)+", "", raw_title, flags=re.IGNORECASE).strip()
