@@ -330,19 +330,20 @@ def export_defectdojo_generic_json(triaged_findings: list[dict[str, Any]], out_p
 
 
 def export_grouped_sarif(triaged_findings: list[dict[str, Any]], out_path: Path) -> None:
-    """Exports deduplicated P0, P1 & P2 findings as a clean SARIF file for GitHub Code Scanning."""
+    """Exports all deduplicated root issues (P0-P3) as a single clean SARIF for GitHub Code Scanning."""
     rules_map: dict[str, dict[str, Any]] = {}
     results = []
 
+    level_map = {"P0": "error", "P1": "error", "P2": "warning", "P3": "note"}
+
     for f in triaged_findings:
-        if f["priority"] not in ("P0", "P1", "P2"):
-            continue
         rid = f"{f['priority']}-{f['rule_id']}"
+        sarif_level = level_map.get(f["priority"], "warning")
         if rid not in rules_map:
             rules_map[rid] = {
                 "id": rid,
                 "shortDescription": {"text": f"[{f['priority']}] {f['title'][:120]}"},
-                "defaultConfiguration": {"level": "error" if f["priority"] in ("P0", "P1") else "warning"},
+                "defaultConfiguration": {"level": sarif_level},
                 "properties": {"tags": [f["priority"].lower(), f["layer"], "mcp-triaged"]},
             }
 
@@ -358,7 +359,7 @@ def export_grouped_sarif(triaged_findings: list[dict[str, Any]], out_path: Path)
 
         results.append({
             "ruleId": rid,
-            "level": "error" if f["priority"] in ("P0", "P1") else "warning",
+            "level": sarif_level,
             "message": {"text": detail},
             "locations": [{
                 "physicalLocation": {
