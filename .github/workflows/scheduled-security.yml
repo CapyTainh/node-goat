@@ -241,3 +241,19 @@ jobs:
             -F "engagement_name=Scheduled CI Scans" \
             -F "auto_create_context=true" \
             -F "close_old_findings=true"
+        
+      - name: Upload Raw Scanner Reports for MCP Cross-Layer Correlation
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: node-goat-static-scan-reports
+          path: |
+            sarif-results/*.sarif
+            semgrep-results.sarif
+            trivy-results.json
+            trivy-image-results.json
+            checkov-reports/results_json.json
+            scorecard-results.sarif
+          if-no-files-found: ignore
+          retention-days: 7  
+            
