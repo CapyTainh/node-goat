@@ -119,8 +119,7 @@ jobs:
           python3 - << 'EOF'
           import json
 
-          sarif_path = "checkov-reports/results_sarif.sarif"
-          sarif = json.load(open(sarif_path, encoding="utf-8"))
+          sarif = json.load(open("checkov-reports/results_sarif.sarif", encoding="utf-8"))
 
           for run in sarif.get("runs") or []:
               for rule in ((run.get("tool") or {}).get("driver") or {}).get("rules") or []:
@@ -137,15 +136,15 @@ jobs:
                   else:
                       props["security-severity"] = "5.3"   # Medium
 
-          with open(sarif_path, "w", encoding="utf-8") as out:
+          with open("checkov-enriched.sarif", "w", encoding="utf-8") as out:
               json.dump(sarif, out, indent=2)
           EOF
 
       - name: Upload Checkov SARIF to GitHub Code Scanning
-        if: always() && hashFiles('checkov-reports/results_sarif.sarif') != ''
+        if: always() && hashFiles('checkov-enriched.sarif') != ''
         uses: github/codeql-action/upload-sarif@v3
         with:
-          sarif_file: checkov-reports/results_sarif.sarif
+          sarif_file: checkov-enriched.sarif
           category: checkov
 
       # --- 5. OpenSSF Scorecard (Staged for MCP DSOMM Governance Scoring Only - Not Uploaded to Code Scanning) ---
