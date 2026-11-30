@@ -1,4 +1,4 @@
-name: MCP Cross-Layer Correlation & OWASP SAMM/DSOMM Gate
+name: MCP Cross-Layer Correlation & OWASP DSOMM Gate
 on:
   workflow_run:
     workflows: ["Ephemeral DAST Scan (OWASP ZAP -> runtime-layer)"]
@@ -8,11 +8,12 @@ on:
 
 jobs:
   mcp-triage-and-maturity:
-    name: Pre-Ingestion Correlation & Maturity Gate (node-goat)
+    name: Pre-Ingestion Correlation & DSOMM Gate (node-goat)
     runs-on: ubuntu-latest
     permissions:
       contents: read
       actions: read
+      security-events: write
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -41,9 +42,7 @@ jobs:
                   artifact_id: art.id,
                   archive_format: 'zip'
                 });
-                const zipPath = `staged-artifacts/${art.name}.zip`;
-                fs.writeFileSync(zipPath, Buffer.from(zip.data));
-                console.log(`Downloaded ${art.name}`);
+                fs.writeFileSync(`staged-artifacts/${art.name}.zip`, Buffer.from(zip.data));
               }
             }
 
@@ -55,7 +54,7 @@ jobs:
       - name: Install PDF & Heatmap Reporting Dependencies
         run: pip install --quiet matplotlib fpdf2
 
-      - name: Run MCP Cross-Layer Triage & OWASP SAMM/DSOMM Scorer
+      - name: Run MCP Cross-Layer Triage & OWASP DSOMM Scorer
         id: mcp
         continue-on-error: true
         run: |
@@ -65,7 +64,30 @@ jobs:
             --repo-name "node-goat" \
             --gate-threshold "P0"
 
-      - name: Publish OWASP SAMM/DSOMM & Triage Scorecard to Job Summary
+      - name: Upload Grouped & Prioritized SARIF to GitHub Code Scanning
+        if: always() && hashFiles('mcp-triage-out/mcp-triage.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: mcp-triage-out/mcp-triage.sarif
+          category: mcp-prioritized-triage
+
+      - name: Import Deduplicated & Prioritized Findings to DefectDojo
+        if: always() && hashFiles('mcp-triage-out/defectdojo-pretriaged.json') != ''
+        run: |
+          curl -i --fail-with-body -X POST "${{ secrets.DEFECTDOJO_URL }}/api/v2/reimport-scan/" \
+            -H "Authorization: Token ${{ secrets.DEFECTDOJO_TOKEN }}" \
+            -F "scan_type=Generic Findings Import" \
+            -F "test_title=MCP Deduplicated & Prioritized Triage" \
+            -F "service=mcp-triaged-layer" \
+            -F "tags=mcp,prioritized,deduplicated" \
+            -F "file=@mcp-triage-out/defectdojo-pretriaged.json" \
+            -F "product_name=node-goat" \
+            -F "product_type_name=GitHub Repositories" \
+            -F "engagement_name=Scheduled CI Scans" \
+            -F "auto_create_context=true" \
+            -F "close_old_findings=true"
+
+      - name: Publish OWASP DSOMM & Triage Scorecard to Job Summary
         if: always() && hashFiles('mcp-triage-out/mcp-evaluation-report.json') != ''
         run: |
           python3 - << 'EOF'
@@ -74,13 +96,12 @@ jobs:
           s = rep["summary"]
           m = rep["maturity"]
           pb = s["priority_breakdown"]
-          md = f"""## SecOps MCP Triage & Maturity Scorecard (`{rep['repository']}`)
+          md = f"""## SecOps MCP Triage & OWASP DSOMM Scorecard (`{rep['repository']}`)
           | Metric | Value |
           | :--- | :--- |
-          | **Raw vs. Triaged Findings** | {s['raw_count']} -> {s['triaged_count']} ({s['noise_reduction_pct']}% noise reduction) |
+          | **Raw vs. Grouped Root Issues** | {s['raw_count']} -> {s['triaged_count']} (**{s['noise_reduction_pct']}% noise reduction**) |
           | **Confirmed Cross-Layer Toxic Paths** | **{s['confirmed_toxic_paths']}** |
           | **Priority Breakdown** | `P0`: {pb['P0']} \| `P1`: {pb['P1']} \| `P2`: {pb['P2']} \| `P3`: {pb['P3']} |
-          | **OWASP SAMM Overall Maturity** | **{m['owasp_samm']['Overall_Pct']}%** |
           | **OWASP DSOMM Overall Maturity** | **{m['owasp_dsomm']['Overall_Pct']}%** |
           """
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
