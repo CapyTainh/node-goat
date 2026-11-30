@@ -13,6 +13,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      security-events: write
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -39,7 +40,6 @@ jobs:
         run: |
           docker network create --internal dast-isolated-net || true
 
-          # Detect exposed port from Dockerfile (fallback to 80/3000/8080)
           EXPOSE_PORT=$(grep -i '^EXPOSE' Dockerfile | awk '{print $2}' | cut -d'/' -f1 | head -n 1)
           TARGET_PORT=${EXPOSE_PORT:-80}
 
@@ -49,7 +49,6 @@ jobs:
             --cap-add=CHOWN --cap-add=SETGID --cap-add=SETUID --cap-add=NET_BIND_SERVICE \
             dast-target:ci
 
-          # Wait for container HTTP readiness (up to 60s)
           for i in $(seq 1 30); do
             if docker run --rm --network dast-isolated-net curlimages/curl:8.12.1 -sf http://target-app:${TARGET_PORT} >/dev/null 2>&1; then
               echo "Target app ready on port ${TARGET_PORT}"
@@ -71,6 +70,63 @@ jobs:
         run: |
           docker rm -f target-app 2>/dev/null || true
           docker network rm dast-isolated-net 2>/dev/null || true
+
+      - name: Convert OWASP ZAP Report to Native SARIF for GitHub Code Scanning
+        if: always() && hashFiles('zap-report.json') != ''
+        run: |
+          python3 - << 'EOF'
+          import json, re
+
+          zap = json.load(open("zap-report.json", encoding="utf-8"))
+          level_map = {"3": "error", "2": "warning", "1": "note", "0": "note"}
+          cvss_map = {"3": "8.5", "2": "5.5", "1": "2.5", "0": "0.0"}
+          rules, results = {}, []
+
+          def clean_html(txt):
+              return re.sub(r"<[^>]+>", " ", txt or "").strip()
+
+          for site in zap.get("site", []):
+              for alert in site.get("alerts", []):
+                  pid = str(alert.get("pluginid", "0"))
+                  rid = f"ZAP-{pid}"
+                  risk = str(alert.get("riskcode", "1"))
+                  cwe = str(alert.get("cweid", ""))
+                  if rid not in rules:
+                      tags = ["dast", "owasp-zap"]
+                      if cwe.isdigit() and int(cwe) > 0:
+                          tags.append(f"external/cwe/cwe-{cwe}")
+                      rules[rid] = {
+                          "id": rid,
+                          "name": alert.get("name", rid),
+                          "shortDescription": {"text": alert.get("name", rid)},
+                          "fullDescription": {"text": clean_html(alert.get("desc", ""))[:1000]},
+                          "help": {"text": clean_html(alert.get("solution", ""))[:1000]},
+                          "defaultConfiguration": {"level": level_map.get(risk, "warning")},
+                          "properties": {"tags": tags, "security-severity": cvss_map.get(risk, "5.0")},
+                      }
+                  endpoints = list({f"{i.get('method', 'GET')} {i.get('uri', '/')}" for i in alert.get("instances", [])[:10]})
+                  results.append({
+                      "ruleId": rid,
+                      "level": level_map.get(risk, "warning"),
+                      "message": {"text": f"[DAST] {alert.get('name', rid)} | Live endpoints: {', '.join(endpoints)}"},
+                      "locations": [{"physicalLocation": {"artifactLocation": {"uri": "Dockerfile"}, "region": {"startLine": 1}}}],
+                  })
+
+          sarif = {
+              "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+              "version": "2.1.0",
+              "runs": [{"tool": {"driver": {"name": "OWASP ZAP DAST", "rules": list(rules.values())}}, "results": results}],
+          }
+          with open("zap-dast.sarif", "w", encoding="utf-8") as out:
+              json.dump(sarif, out, indent=2)
+          EOF
+
+      - name: Upload OWASP ZAP SARIF to GitHub Code Scanning
+        if: always() && hashFiles('zap-dast.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: zap-dast.sarif
+          category: owasp-zap-dast
 
       - name: Upload DAST Report Artifact for MCP Cross-Layer Correlation
         if: always() && hashFiles('zap-report.json') != ''
