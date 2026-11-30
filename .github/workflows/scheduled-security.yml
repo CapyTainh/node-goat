@@ -11,7 +11,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      security-events: write
       actions: read
       id-token: write
       issues: read
@@ -23,7 +22,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # --- 1. GitHub CodeQL (Semantic SAST) ---
+      # --- 1. GitHub CodeQL (Semantic SAST -> Staged for MCP) ---
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v3
         with:
@@ -32,11 +31,11 @@ jobs:
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v3
         with:
-          upload: true
+          upload: false
           output: sarif-results
 
       # --- 2. Trivy Filesystem (SCA, Secrets & CycloneDX SBOM) ---
-      - name: Trivy Filesystem Scan (for DefectDojo)
+      - name: Trivy Filesystem Scan
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: 'fs'
@@ -45,23 +44,6 @@ jobs:
           severity: 'CRITICAL,HIGH'
           format: 'json'
           output: 'trivy-results.json'
-
-      - name: Trivy Filesystem SARIF (for GitHub Security)
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          scan-type: 'fs'
-          scan-ref: '.'
-          scanners: 'vuln,secret'
-          severity: 'CRITICAL,HIGH'
-          limit-severities-for-sarif: true
-          format: 'sarif'
-          output: 'trivy-results.sarif'
-
-      - name: Upload Trivy Filesystem SARIF to GitHub Security
-        uses: github/codeql-action/upload-sarif@v3
-        with:
-          sarif_file: trivy-results.sarif
-          category: trivy-fs
 
       - name: Generate CycloneDX SBOM
         uses: aquasecurity/trivy-action@v0.36.0
@@ -93,7 +75,7 @@ jobs:
         continue-on-error: true
         run: docker build -t local-scan:ci .
 
-      - name: Trivy Container Image Scan (for DefectDojo)
+      - name: Trivy Container Image Scan
         if: steps.check_docker.outputs.exists == 'true'
         continue-on-error: true
         uses: aquasecurity/trivy-action@v0.36.0
@@ -104,40 +86,14 @@ jobs:
           format: 'json'
           output: 'trivy-image-results.json'
 
-      - name: Trivy Container Image SARIF (for GitHub Security)
-        if: steps.check_docker.outputs.exists == 'true'
-        continue-on-error: true
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          scan-type: 'image'
-          image-ref: 'local-scan:ci'
-          severity: 'CRITICAL,HIGH'
-          limit-severities-for-sarif: true
-          format: 'sarif'
-          output: 'trivy-image-results.sarif'
-
-      - name: Upload Trivy Container SARIF to GitHub Security
-        if: steps.check_docker.outputs.exists == 'true' && hashFiles('trivy-image-results.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
-        with:
-          sarif_file: trivy-image-results.sarif
-          category: trivy-image
-
       # --- 4. Checkov (Dockerfiles, Terraform, Pulumi IaC & GitHub Workflows) ---
       - name: Checkov IaC, Dockerfile & CI/CD Scan
         uses: bridgecrewio/checkov-action@v12
         with:
           directory: .
-          output_format: sarif,json
+          output_format: json
           output_file_path: checkov-reports
           soft_fail: true
-
-      - name: Upload Checkov SARIF to GitHub Security
-        if: hashFiles('checkov-reports/results_sarif.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
-        with:
-          sarif_file: checkov-reports/results_sarif.sarif
-          category: checkov
 
       # --- 5. OpenSSF Scorecard (CI/CD Top 10 & Supply Chain Posture) ---
       - name: OpenSSF Scorecard Analysis
@@ -149,99 +105,7 @@ jobs:
           results_format: sarif
           publish_results: false
 
-      - name: Upload OpenSSF Scorecard SARIF to GitHub Security
-        if: github.event_name != 'pull_request' && hashFiles('scorecard-results.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
-        with:
-          sarif_file: scorecard-results.sarif
-          category: scorecard
-
-      # --- 6. Sync All Results to DefectDojo by Architectural Layer (Skipped on PRs) ---
-      - name: Import CodeQL SARIF to DefectDojo
-        if: github.event_name != 'pull_request'
-        run: |
-          SARIF_FILE=$(ls sarif-results/*.sarif | head -n 1)
-          curl -i --fail-with-body -X POST "${{ secrets.DEFECTDOJO_URL }}/api/v2/reimport-scan/" \
-            -H "Authorization: Token ${{ secrets.DEFECTDOJO_TOKEN }}" \
-            -F "scan_type=SARIF" \
-            -F "test_title=CodeQL SAST" \
-            -F "service=code-layer" \
-            -F "tags=sast,codeql" \
-            -F "file=@$SARIF_FILE" \
-            -F "product_name=node-goat" \
-            -F "product_type_name=GitHub Repositories" \
-            -F "engagement_name=Scheduled CI Scans" \
-            -F "auto_create_context=true" \
-            -F "close_old_findings=true"
-
-      - name: Import Trivy Filesystem Report to DefectDojo
-        if: github.event_name != 'pull_request'
-        run: |
-          curl -i --fail-with-body -X POST "${{ secrets.DEFECTDOJO_URL }}/api/v2/reimport-scan/" \
-            -H "Authorization: Token ${{ secrets.DEFECTDOJO_TOKEN }}" \
-            -F "scan_type=Trivy Scan" \
-            -F "test_title=Trivy SCA & Secrets" \
-            -F "service=dependency-layer" \
-            -F "tags=sca,secrets,trivy" \
-            -F "file=@trivy-results.json" \
-            -F "product_name=node-goat" \
-            -F "product_type_name=GitHub Repositories" \
-            -F "engagement_name=Scheduled CI Scans" \
-            -F "auto_create_context=true" \
-            -F "close_old_findings=true"
-
-      - name: Import Trivy Container Image Report to DefectDojo
-        if: github.event_name != 'pull_request' && hashFiles('trivy-image-results.json') != ''
-        run: |
-          curl -i --fail-with-body -X POST "${{ secrets.DEFECTDOJO_URL }}/api/v2/reimport-scan/" \
-            -H "Authorization: Token ${{ secrets.DEFECTDOJO_TOKEN }}" \
-            -F "scan_type=Trivy Scan" \
-            -F "test_title=Trivy Container Image" \
-            -F "service=container-layer" \
-            -F "tags=container,trivy" \
-            -F "file=@trivy-image-results.json" \
-            -F "product_name=node-goat" \
-            -F "product_type_name=GitHub Repositories" \
-            -F "engagement_name=Scheduled CI Scans" \
-            -F "auto_create_context=true" \
-            -F "close_old_findings=true"
-
-      - name: Import Checkov IaC & CI/CD Report to DefectDojo
-        if: github.event_name != 'pull_request' && hashFiles('checkov-reports/results_json.json') != ''
-        run: |
-          if [ -s "checkov-reports/results_json.json" ]; then
-            curl -i --fail-with-body -X POST "${{ secrets.DEFECTDOJO_URL }}/api/v2/reimport-scan/" \
-              -H "Authorization: Token ${{ secrets.DEFECTDOJO_TOKEN }}" \
-              -F "scan_type=Checkov Scan" \
-              -F "test_title=Checkov IaC & CI/CD" \
-              -F "service=iac-cicd-layer" \
-              -F "tags=iac,cicd,checkov" \
-              -F "file=@checkov-reports/results_json.json" \
-              -F "product_name=node-goat" \
-              -F "product_type_name=GitHub Repositories" \
-              -F "engagement_name=Scheduled CI Scans" \
-              -F "auto_create_context=true" \
-              -F "close_old_findings=true"
-          else
-            echo "Checkov JSON report is empty; skipping upload."
-          fi
-
-      - name: Import OpenSSF Scorecard Report to DefectDojo
-        if: github.event_name != 'pull_request' && hashFiles('scorecard-results.sarif') != ''
-        run: |
-          curl -i --fail-with-body -X POST "${{ secrets.DEFECTDOJO_URL }}/api/v2/reimport-scan/" \
-            -H "Authorization: Token ${{ secrets.DEFECTDOJO_TOKEN }}" \
-            -F "scan_type=SARIF" \
-            -F "test_title=OpenSSF Scorecard" \
-            -F "service=governance-posture" \
-            -F "tags=cicd,scorecard,spvs" \
-            -F "file=@scorecard-results.sarif" \
-            -F "product_name=node-goat" \
-            -F "product_type_name=GitHub Repositories" \
-            -F "engagement_name=Scheduled CI Scans" \
-            -F "auto_create_context=true" \
-            -F "close_old_findings=true"
-        
+      # --- 6. Stage All Raw Reports for MCP Pre-Ingestion Deduplication & Correlation ---
       - name: Upload Raw Scanner Reports for MCP Cross-Layer Correlation
         if: always()
         uses: actions/upload-artifact@v4
@@ -255,5 +119,4 @@ jobs:
             checkov-reports/results_json.json
             scorecard-results.sarif
           if-no-files-found: ignore
-          retention-days: 7  
-            
+          retention-days: 7
