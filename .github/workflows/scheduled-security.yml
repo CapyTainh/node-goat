@@ -2,7 +2,7 @@ name: Scheduled Security Scan (SAST, Trivy, Checkov, Scorecard & DefectDojo)
 on:
   pull_request:
   schedule:
-    - cron: '0 0,8,16 * * *'
+    - cron: '0 2 * * 1'
   workflow_dispatch:
 
 jobs:
