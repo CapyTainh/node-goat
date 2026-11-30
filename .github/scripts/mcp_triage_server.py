@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Pre-Ingestion MCP Scoring, Root-Cause Grouping & Finding-Aware OWASP DSOMM Engine.
+Pre-Ingestion MCP Scoring, Selective Root-Cause Grouping & Finding-Aware OWASP DSOMM Engine.
 Outputs:
-1. `mcp-triage.sarif` -> Uploaded to GitHub Code Scanning (P0/P1 grouped actionable alerts)
-2. `defectdojo-pretriaged.json` -> Imported to DefectDojo (deduplicated P0-P3 root findings)
+1. `defectdojo-pretriaged.json` -> Sole ingestion into DefectDojo (accurate 5-level severities, enriched descriptions & references)
+2. `triage-audit-log.json` -> Full trace of raw -> grouped reductions, merged items, and priority assignments
 3. `management-maturity-report.pdf` + `dsomm-circular-heatmap.png` -> Executive DSOMM report
 4. `benchmark-metrics.csv` + `mcp-evaluation-report.json` -> Dissertation empirical metrics
 """
@@ -33,9 +33,35 @@ def _normalize_cwe(raw_cwe: Any) -> str:
     return match.group(1) if match else ""
 
 
-def parse_staged_artifacts(stage_dir: Path) -> list[dict[str, Any]]:
-    """Parses raw SARIF and JSON artifacts across all 6 scanner layers."""
+def _clean_html(text: str) -> str:
+    return re.sub(r"<[^>]+>", " ", text or "").strip()
+
+
+def _severity_from_sarif(level: str, sec_sev: Any) -> str:
+    """Maps SARIF CVSS security-severity or level to DefectDojo's 5-level severity scale."""
+    try:
+        score = float(sec_sev)
+        if score >= 9.0:
+            return "Critical"
+        if score >= 7.0:
+            return "High"
+        if score >= 4.0:
+            return "Medium"
+        if score > 0.0:
+            return "Low"
+        return "Informational"
+    except (TypeError, ValueError):
+        return {"error": "High", "warning": "Medium", "note": "Low"}.get(level, "Medium")
+
+
+def parse_staged_artifacts(stage_dir: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """
+    Parses raw SARIF and JSON artifacts across scanner layers.
+    - Extracts full rule help, descriptions, mitigation, and reference URLs.
+    - Separates OpenSSF Scorecard governance checks into posture metrics (no misplaced code tickets).
+    """
     findings: list[dict[str, Any]] = []
+    governance_checks: list[dict[str, Any]] = []
 
     # 1. SARIF inputs (CodeQL / Semgrep -> code-layer, Scorecard -> governance-posture)
     for pattern, default_layer, prefix in [
@@ -49,28 +75,46 @@ def parse_staged_artifacts(stage_dir: Path) -> list[dict[str, Any]]:
                 rules = {r["id"]: r for r in run.get("tool", {}).get("driver", {}).get("rules", []) if "id" in r}
                 for res in run.get("results", []):
                     rule_id = res.get("ruleId", "UNKNOWN")
-                    # Suppress Scorecard workflow-level pinning noise already covered by Semgrep/Checkov
-                    if default_layer == "governance-posture" and rule_id in (
-                        "PinnedDependenciesID",
-                        "TokenPermissionsID",
-                    ):
-                        continue
                     rule_meta = rules.get(rule_id, {})
-                    tags = rule_meta.get("properties", {}).get("tags", [])
+                    props = rule_meta.get("properties", {})
+                    tags = props.get("tags", [])
+                    raw_msg = res.get("message", {}).get("text", rule_id).splitlines()[0]
+
+                    if default_layer == "governance-posture":
+                        governance_checks.append({
+                            "rule_id": rule_id,
+                            "summary": raw_msg,
+                            "passed": "score is 10" in raw_msg.lower() or "score is 9" in raw_msg.lower(),
+                        })
+                        continue
+
                     cwe = next((_normalize_cwe(t) for t in tags if "cwe-" in t.lower()), "")
                     if not cwe:
                         cwe = _normalize_cwe(rule_id)
+
                     level = res.get("level", "warning")
-                    sev = {"error": "High", "warning": "Medium", "note": "Low"}.get(level, "Medium")
-                    if default_layer == "code-layer" and cwe in WEB_EXPLOITABLE_CWES and sev == "Medium":
+                    sev = _severity_from_sarif(level, props.get("security-severity"))
+                    if default_layer == "code-layer" and cwe in WEB_EXPLOITABLE_CWES and sev in ("Medium", "Low"):
                         sev = "High"
+
                     loc = (res.get("locations") or [{}])[0].get("physicalLocation", {})
                     file_path = loc.get("artifactLocation", {}).get("uri", "")
                     line = loc.get("region", {}).get("startLine", 1)
-                    raw_msg = res.get("message", {}).get("text", rule_id).splitlines()[0]
+
+                    full_desc = (
+                        rule_meta.get("fullDescription", {}).get("text")
+                        or rule_meta.get("shortDescription", {}).get("text")
+                        or raw_msg
+                    )
+                    help_text = rule_meta.get("help", {}).get("text") or ""
+                    help_uri = rule_meta.get("helpUri") or ""
+                    refs = [help_uri] if help_uri else []
+                    if cwe.isdigit():
+                        refs.append(f"https://cwe.mitre.org/data/definitions/{cwe}.html")
+
                     findings.append({
                         "layer": default_layer,
-                        "tool": path.stem,
+                        "tool": "CodeQL" if "codeql" in path.stem.lower() else "Semgrep",
                         "rule_id": rule_id,
                         "title": f"{prefix} {raw_msg[:130]}",
                         "severity": sev,
@@ -81,6 +125,9 @@ def parse_staged_artifacts(stage_dir: Path) -> list[dict[str, Any]]:
                         "line": line,
                         "endpoints": [],
                         "malware": False,
+                        "detail_text": full_desc,
+                        "remediation_text": help_text or f"Review and remediate `{rule_id}` at `{file_path}:{line}`.",
+                        "references": list(dict.fromkeys(refs)),
                     })
 
     # 2. Trivy FS & Container JSON (dependency-layer & container-layer)
@@ -96,16 +143,28 @@ def parse_staged_artifacts(stage_dir: Path) -> list[dict[str, Any]]:
                     cve = vuln.get("VulnerabilityID", "")
                     pkg = vuln.get("PkgName", "")
                     installed = vuln.get("InstalledVersion", "")
+                    fixed = vuln.get("FixedVersion", "")
                     sev = vuln.get("Severity", "MEDIUM").capitalize()
-                    if sev not in ("Critical", "High", "Medium", "Low"):
+                    if sev not in ("Critical", "High", "Medium", "Low", "Informational"):
                         sev = "Medium"
                     cwes = vuln.get("CweIDs") or []
                     cwe = _normalize_cwe(cwes[0]) if cwes else ""
-                    # Strict OSV malware prefix check (avoids false positives on words like "malicious X server")
                     is_mal = cve.startswith("MAL-")
+
+                    refs = list(vuln.get("References") or [])[:6]
+                    if vuln.get("PrimaryURL") and vuln["PrimaryURL"] not in refs:
+                        refs.insert(0, vuln["PrimaryURL"])
+                    if cwe.isdigit():
+                        refs.append(f"https://cwe.mitre.org/data/definitions/{cwe}.html")
+
+                    fix_advice = (
+                        f"Upgrade `{pkg}` from `{installed}` to `{fixed}`."
+                        if fixed
+                        else f"No upstream patch version reported yet for `{pkg}@{installed}`; apply vendor mitigation or restrict exposure."
+                    )
                     findings.append({
                         "layer": layer,
-                        "tool": "trivy",
+                        "tool": "Trivy",
                         "rule_id": cve,
                         "title": f"{prefix} {cve}: {vuln.get('Title', cve)[:110]}",
                         "severity": "Critical" if is_mal else sev,
@@ -116,9 +175,12 @@ def parse_staged_artifacts(stage_dir: Path) -> list[dict[str, Any]]:
                         "line": 1,
                         "endpoints": [],
                         "malware": is_mal,
+                        "detail_text": vuln.get("Description", vuln.get("Title", cve)),
+                        "remediation_text": fix_advice,
+                        "references": list(dict.fromkeys(refs)),
                     })
 
-    # 3. Checkov JSON (iac-cicd-layer)
+    # 3. Checkov JSON (iac-cicd-layer -> kept ungrouped per file/line for direct remediation)
     for path in stage_dir.rglob("*results_json.json"):
         raw_ckv = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
         reports = raw_ckv if isinstance(raw_ckv, list) else [raw_ckv]
@@ -126,68 +188,100 @@ def parse_staged_artifacts(stage_dir: Path) -> list[dict[str, Any]]:
             for check in rep.get("results", {}).get("failed_checks", []):
                 cid = check.get("check_id", "CKV_UNKNOWN")
                 is_secret = "SECRET" in cid.upper()
+                guideline = check.get("guideline") or ""
+                fpath = check.get("file_path", "").lstrip("/")
+                fline = (check.get("file_line_range") or [1])[0]
                 findings.append({
                     "layer": "iac-cicd-layer",
-                    "tool": "checkov",
+                    "tool": "Checkov",
                     "rule_id": cid,
                     "title": f"[{'Secret' if is_secret else 'IaC'}] {check.get('check_name', cid)}",
                     "severity": "High" if is_secret else "Medium",
                     "cwe": "798" if is_secret else "",
                     "cve": "",
                     "package": "",
-                    "file_path": check.get("file_path", "").lstrip("/"),
-                    "line": (check.get("file_line_range") or [1])[0],
+                    "file_path": fpath,
+                    "line": fline,
                     "endpoints": [],
                     "malware": False,
+                    "detail_text": f"Checkov policy `{cid}` failed in `{fpath}` (line {fline}): {check.get('check_name', cid)}.",
+                    "remediation_text": f"Follow Checkov guideline for `{cid}` to harden `{fpath}` at line {fline}.",
+                    "references": [guideline] if guideline else [],
                 })
 
     # 4. OWASP ZAP JSON (runtime-layer)
     for path in stage_dir.rglob("zap-report.json"):
         zap = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
-        risk_map = {"3": "High", "2": "Medium", "1": "Low", "0": "Info"}
+        risk_map = {"3": "High", "2": "Medium", "1": "Low", "0": "Informational"}
         for site in zap.get("site", []):
             for alert in site.get("alerts", []):
                 risk = str(alert.get("riskcode", "1"))
                 conf = str(alert.get("confidence", "2"))
-                if risk == "0" or conf == "1":
+                if conf == "1":
                     continue
                 cwe = _normalize_cwe(alert.get("cweid", ""))
                 endpoints = list({
                     f"{i.get('method', 'GET')} {i.get('uri', '/')}"
                     for i in alert.get("instances", [])[:15]
                 })
+                refs = [u.strip() for u in clean_html(alert.get("reference", "")).split() if u.startswith("http")][:5]
+                if cwe.isdigit() and int(cwe) > 0:
+                    refs.append(f"https://cwe.mitre.org/data/definitions/{cwe}.html")
+
                 findings.append({
                     "layer": "runtime-layer",
-                    "tool": "owasp-zap",
+                    "tool": "OWASP ZAP",
                     "rule_id": f"ZAP-{alert.get('pluginid', '0')}",
                     "title": f"[DAST] {alert.get('name', 'ZAP Alert')}",
                     "severity": risk_map.get(risk, "Medium"),
-                    "cwe": cwe,
+                    "cwe": cwe if (cwe.isdigit() and int(cwe) > 0) else "",
                     "cve": "",
                     "package": "",
                     "file_path": "Dockerfile",
                     "line": 1,
                     "endpoints": endpoints,
                     "malware": False,
+                    "detail_text": _clean_html(alert.get("desc", alert.get("name", ""))),
+                    "remediation_text": _clean_html(alert.get("solution", "")) or "Apply recommended HTTP/runtime hardening.",
+                    "references": list(dict.fromkeys(refs)),
                 })
 
-    return findings
+    gov_summary = {
+        "total_checks": len(governance_checks),
+        "failed_checks": sum(1 for g in governance_checks if not g["passed"]),
+        "checks": governance_checks,
+    }
+    return findings, gov_summary
 
 
-def correlate_and_prioritize(findings: list[dict[str, Any]]) -> dict[str, Any]:
+def correlate_and_prioritize(findings: list[dict[str, Any]], gov_summary: dict[str, Any]) -> dict[str, Any]:
     """
-    Groups findings by root cause:
-    - Collapses shared CVEs across Debian/OS sub-packages into 1 finding with affected_packages list.
-    - Collapses repeated SAST/IaC rule violations across files into 1 grouped finding with affected_locations.
-    - Links static SAST CWEs with live DAST CWEs into P0 Confirmed Cross-Layer Toxic Paths.
+    Selective Root-Cause Grouping & Audit Trace:
+    - Groups ONLY shared CVEs across OS/dependency sub-packages and repeated DAST alerts across endpoints.
+    - Preserves individual line-level SAST & IaC findings so every code line remains actionable.
+    - Keeps DefectDojo technical severity (`Critical`/`High`/`Medium`/`Low`/`Informational`) accurate and distinct from P0-P3 tags.
     """
     dast_cwes = {f["cwe"] for f in findings if f["layer"] == "runtime-layer" and f["cwe"]}
     sast_cwes = {f["cwe"] for f in findings if f["layer"] == "code-layer" and f["cwe"]}
 
     grouped: dict[str, dict[str, Any]] = {}
+    merge_events: list[dict[str, Any]] = []
+
     for item in findings:
-        # Root-cause grouping key: (layer + cve) for CVEs, or (layer + rule_id) for code/IaC/DAST rules
-        key = f"{item['layer']}|{item['cve']}" if item["cve"] else f"{item['layer']}|{item['rule_id']}"
+        # Selective grouping key:
+        # 1. Container/SCA CVEs -> group by (layer + cve) to collapse multi-package OS duplicates
+        # 2. Runtime DAST alerts -> group by (layer + rule_id) to collapse multi-endpoint duplicates
+        # 3. Code SAST & IaC -> DO NOT group across lines; key by (layer + rule_id + file_path + line)
+        if item["layer"] in ("container-layer", "dependency-layer") and item["cve"]:
+            key = f"{item['layer']}|{item['cve']}"
+            group_reason = f"Shared CVE `{item['cve']}` across multiple sub-packages in `{item['layer']}`"
+        elif item["layer"] == "runtime-layer":
+            key = f"{item['layer']}|{item['rule_id']}"
+            group_reason = f"Same OWASP ZAP rule `{item['rule_id']}` across multiple live endpoints"
+        else:
+            key = f"{item['layer']}|{item['rule_id']}|{item['file_path']}|{item['line']}"
+            group_reason = "Line-level preservation (not grouped across distinct code/IaC lines)"
+
         loc_str = f"{item['file_path']}:{item['line']}" if item["file_path"] else ""
 
         if key in grouped:
@@ -200,14 +294,23 @@ def correlate_and_prioritize(findings: list[dict[str, Any]]) -> dict[str, Any]:
             for ep in item["endpoints"]:
                 if ep not in entry["endpoints"]:
                     entry["endpoints"].append(ep)
+            merge_events.append({
+                "group_key": key,
+                "title": entry["title"],
+                "merged_package_or_endpoint": item["package"] or (", ".join(item["endpoints"]) if item["endpoints"] else loc_str),
+                "reason": group_reason,
+                "new_occurrence_count": entry["occurrences"],
+            })
             continue
 
         is_toxic_path = bool(item["cwe"] and item["cwe"] in dast_cwes and item["cwe"] in sast_cwes)
 
+        # Separate Contextual Priority (P0-P3) from Technical Severity (Critical..Informational)
         if item["malware"] or is_toxic_path:
             priority = "P0"
+            item["severity"] = "Critical"
             rationale = (
-                f"Confirmed Cross-Layer Toxic Path (CWE-{item['cwe']} found in both SAST & Live DAST)"
+                f"Confirmed Cross-Layer Toxic Path (CWE-{item['cwe']} verified in both SAST & Live DAST)"
                 if is_toxic_path
                 else "Active Supply-Chain Malware Indicator (OSV MAL-*)"
             )
@@ -215,13 +318,13 @@ def correlate_and_prioritize(findings: list[dict[str, Any]]) -> dict[str, Any]:
             item["layer"] == "runtime-layer" or item["cwe"] in WEB_EXPLOITABLE_CWES
         ):
             priority = "P1"
-            rationale = "High-severity exploitable weakness in runtime or web-facing code path"
+            rationale = "Exploitable high/critical weakness in live runtime or web-facing code path"
         elif item["severity"] in ("Critical", "High"):
             priority = "P2"
-            rationale = "High-severity static/dependency finding without confirmed live runtime exposure"
+            rationale = f"{item['severity']}-severity static/container finding without confirmed live runtime exposure"
         else:
             priority = "P3"
-            rationale = "Moderate/low severity backlog item"
+            rationale = f"{item['severity']}-severity hygiene or hardening backlog item"
 
         item["occurrences"] = 1
         item["affected_packages"] = [item["package"]] if item["package"] else []
@@ -229,29 +332,60 @@ def correlate_and_prioritize(findings: list[dict[str, Any]]) -> dict[str, Any]:
         item["priority"] = priority
         item["toxic_path"] = is_toxic_path
         item["rationale"] = rationale
+        item["group_reason"] = group_reason
         grouped[key] = item
 
-    triaged_list = sorted(grouped.values(), key=lambda x: (x["priority"], -x["occurrences"]))
+    sev_rank = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3, "Informational": 4}
+    triaged_list = sorted(
+        grouped.values(),
+        key=lambda x: (x["priority"], sev_rank.get(x["severity"], 5), -x["occurrences"]),
+    )
 
     toxic_paths = sum(1 for f in triaged_list if f["toxic_path"])
-    layer_breakdown: dict[str, int] = {}
+    raw_by_layer: dict[str, int] = {}
+    for f in findings:
+        raw_by_layer[f["layer"]] = raw_by_layer.get(f["layer"], 0) + 1
+
+    triaged_by_layer: dict[str, int] = {}
     for f in triaged_list:
-        layer_breakdown[f["layer"]] = layer_breakdown.get(f["layer"], 0) + 1
+        triaged_by_layer[f["layer"]] = triaged_by_layer.get(f["layer"], 0) + 1
+
+    audit_log = {
+        "raw_total": len(findings),
+        "triaged_total": len(triaged_list),
+        "eliminated_duplicates": len(findings) - len(triaged_list),
+        "noise_reduction_pct": round((1 - len(triaged_list) / max(len(findings), 1)) * 100, 2),
+        "layer_comparison": {
+            layer: {
+                "raw": raw_by_layer.get(layer, 0),
+                "triaged": triaged_by_layer.get(layer, 0),
+                "collapsed": raw_by_layer.get(layer, 0) - triaged_by_layer.get(layer, 0),
+            }
+            for layer in sorted(set(raw_by_layer) | set(triaged_by_layer))
+        },
+        "governance_posture_excluded_from_code_tickets": gov_summary,
+        "merge_events": merge_events,
+    }
 
     return {
         "raw_count": len(findings),
         "triaged_count": len(triaged_list),
-        "noise_reduction_pct": round((1 - len(triaged_list) / max(len(findings), 1)) * 100, 2),
+        "noise_reduction_pct": audit_log["noise_reduction_pct"],
         "confirmed_toxic_paths": toxic_paths,
-        "layer_breakdown": layer_breakdown,
+        "layer_breakdown": triaged_by_layer,
         "priority_breakdown": {
             p: sum(1 for f in triaged_list if f["priority"] == p) for p in ("P0", "P1", "P2", "P3")
         },
+        "severity_breakdown": {
+            s: sum(1 for f in triaged_list if f["severity"] == s)
+            for s in ("Critical", "High", "Medium", "Low", "Informational")
+        },
         "findings": triaged_list,
+        "audit_log": audit_log,
     }
 
 
-def compute_dsomm_scores(triage_summary: dict[str, Any], enabled_layers: set[str]) -> dict[str, Any]:
+def compute_dsomm_scores(triage_summary: dict[str, Any], enabled_layers: set[str], gov_summary: dict[str, Any]) -> dict[str, Any]:
     """
     Finding-Aware Scoped 8-Axis OWASP DSOMM Maturity Scoring:
     - 50% Control Coverage (L1-L3): Earned by active automated security controls in CI.
@@ -260,14 +394,17 @@ def compute_dsomm_scores(triage_summary: dict[str, Any], enabled_layers: set[str
     findings = triage_summary["findings"]
     pb = triage_summary["priority_breakdown"]
 
-    def _layer_hygiene(layer_name: str, extra_p0: int = 0) -> float:
+    def _layer_hygiene(layer_name: str) -> float:
         layer_items = [f for f in findings if f["layer"] == layer_name]
-        p0_cnt = sum(1 for f in layer_items if f["priority"] == "P0") + extra_p0
+        p0_cnt = sum(1 for f in layer_items if f["priority"] == "P0")
         p1_cnt = sum(1 for f in layer_items if f["priority"] == "P1")
         p2_cnt = sum(1 for f in layer_items if f["priority"] == "P2")
         p3_cnt = sum(1 for f in layer_items if f["priority"] == "P3")
-        penalty = min(p0_cnt * 15.0 + p1_cnt * 6.0 + p2_cnt * 2.5 + p3_cnt * 1.0, 45.0)
+        penalty = min(p0_cnt * 15.0 + p1_cnt * 5.0 + p2_cnt * 2.5 + p3_cnt * 1.0, 45.0)
         return max(5.0, round(50.0 - penalty, 1))
+
+    gov_failed = gov_summary.get("failed_checks", 0)
+    gov_hygiene = max(5.0, round(50.0 - min(gov_failed * 4.0, 40.0), 1))
 
     axes_pct = {
         "Static_Depth_Apps": round((50.0 if "sast" in enabled_layers else 0.0) + _layer_hygiene("code-layer"), 1),
@@ -275,7 +412,7 @@ def compute_dsomm_scores(triage_summary: dict[str, Any], enabled_layers: set[str
         "Dynamic_Depth_Apps": round((50.0 if "dast" in enabled_layers else 0.0) + _layer_hygiene("runtime-layer"), 1),
         "Dynamic_Depth_Container": round((50.0 if "container" in enabled_layers else 0.0) + _layer_hygiene("container-layer"), 1),
         "Patch_Management_SCA": round((50.0 if "sca" in enabled_layers else 0.0) + _layer_hygiene("dependency-layer"), 1),
-        "Build_And_Source_Control": round((50.0 if "scorecard" in enabled_layers else 0.0) + _layer_hygiene("governance-posture"), 1),
+        "Build_And_Source_Control": round((50.0 if "scorecard" in enabled_layers else 0.0) + gov_hygiene, 1),
         "Design_Threat_Modeling": round((50.0 if "threat-model" in enabled_layers else 20.0) + (30.0 if (pb["P0"] + pb["P1"]) == 0 else 10.0), 1),
         "Consolidation_And_Gate": round(50.0 + (50.0 if pb["P0"] == 0 else 15.0), 1),
     }
@@ -292,29 +429,47 @@ def compute_dsomm_scores(triage_summary: dict[str, Any], enabled_layers: set[str
 
 
 def export_defectdojo_generic_json(triaged_findings: list[dict[str, Any]], out_path: Path) -> None:
-    """Exports grouped, prioritized findings into DefectDojo's Generic Findings Import JSON schema."""
+    """Exports selectively grouped, prioritized findings into DefectDojo's Generic Findings Import JSON schema."""
     dd_findings = []
     for f in triaged_findings:
-        tags = [f["priority"].lower(), f["layer"].replace("-layer", ""), f["tool"]]
+        tags = [f["priority"].lower(), f["layer"].replace("-layer", ""), f["tool"].lower().replace(" ", "-")]
         if f["toxic_path"]:
             tags.append("toxic-path")
 
         desc_lines = [
-            f"**Pre-Ingestion MCP Priority:** `{f['priority']}` — {f['rationale']}",
-            f"- **Layer:** `{f['layer']}` | **Scanner:** `{f['tool']}` | **Grouped Occurrences:** `{f['occurrences']}`",
+            f"### Triage Summary",
+            f"- **MCP Priority:** `{f['priority']}` | **Technical Severity:** `{f['severity']}`",
+            f"- **Rationale:** {f['rationale']}",
+            f"- **Layer:** `{f['layer']}` | **Scanner:** `{f['tool']}` | **Rule ID:** `{f['rule_id']}` | **Occurrences:** `{f['occurrences']}`",
+            "",
+            f"### Vulnerability Details",
+            f"{f['detail_text']}",
         ]
         if f["affected_packages"]:
-            desc_lines.append(f"- **Affected Packages ({len(f['affected_packages'])}):** `{', '.join(f['affected_packages'][:15])}`")
-        if f["affected_locations"]:
-            desc_lines.append("- **Affected Code / File Locations:**\n" + "\n".join(f"  - `{loc}`" for loc in f["affected_locations"][:15]))
+            desc_lines.extend([
+                "",
+                f"### Affected Packages ({len(f['affected_packages'])})",
+                "\n".join(f"- `{pkg}`" for pkg in f["affected_packages"][:25]),
+            ])
+        if f["affected_locations"] and f["layer"] not in ("container-layer", "runtime-layer"):
+            desc_lines.extend([
+                "",
+                f"### Affected File Location",
+                "\n".join(f"- `{loc}`" for loc in f["affected_locations"][:15]),
+            ])
         if f["endpoints"]:
-            desc_lines.append("- **Live Runtime Endpoints:**\n" + "\n".join(f"  - `{ep}`" for ep in f["endpoints"][:10]))
+            desc_lines.extend([
+                "",
+                f"### Live Runtime Endpoints ({len(f['endpoints'])})",
+                "\n".join(f"- `{ep}`" for ep in f["endpoints"][:15]),
+            ])
 
         entry: dict[str, Any] = {
             "title": f["title"],
             "severity": f["severity"],
             "description": "\n".join(desc_lines),
-            "mitigation": f"Remediate {f['rule_id']} across affected locations/packages (Priority {f['priority']}).",
+            "mitigation": f["remediation_text"],
+            "references": "\n".join(f["references"]) if f["references"] else "",
             "file_path": f["file_path"] or "repository-root",
             "line": max(int(f["line"] or 1), 1),
             "tags": tags,
@@ -328,63 +483,6 @@ def export_defectdojo_generic_json(triaged_findings: list[dict[str, Any]], out_p
         dd_findings.append(entry)
 
     out_path.write_text(json.dumps({"findings": dd_findings}, indent=2), encoding="utf-8")
-
-
-def export_grouped_sarif(triaged_findings: list[dict[str, Any]], out_path: Path) -> None:
-    """Exports all deduplicated root issues (P0-P3) as a single clean SARIF for GitHub Code Scanning."""
-    rules_map: dict[str, dict[str, Any]] = {}
-    results = []
-
-    level_map = {"P0": "error", "P1": "error", "P2": "warning", "P3": "note"}
-
-    for f in triaged_findings:
-        rid = f"{f['priority']}-{f['rule_id']}"
-        sarif_level = level_map.get(f["priority"], "warning")
-        if rid not in rules_map:
-            rules_map[rid] = {
-                "id": rid,
-                "shortDescription": {"text": f"[{f['priority']}] {f['title'][:120]}"},
-                "defaultConfiguration": {"level": sarif_level},
-                "properties": {"tags": [f["priority"].lower(), f["layer"], "mcp-triaged"]},
-            }
-
-        loc_uri = (f["file_path"] or "Dockerfile").lstrip("/")
-        if loc_uri.startswith("local-scan:") or loc_uri == "no file associated with this alert":
-            loc_uri = "Dockerfile"
-
-        detail = f"[{f['priority']}] {f['rationale']} | Grouped occurrences: {f['occurrences']}."
-        if f["affected_packages"]:
-            detail += f" Packages: {', '.join(f['affected_packages'][:10])}."
-        if f["endpoints"]:
-            detail += f" Live endpoints: {', '.join(f['endpoints'][:5])}."
-
-        results.append({
-            "ruleId": rid,
-            "level": sarif_level,
-            "message": {"text": detail},
-            "locations": [{
-                "physicalLocation": {
-                    "artifactLocation": {"uri": loc_uri},
-                    "region": {"startLine": max(int(f["line"] or 1), 1)},
-                }
-            }],
-        })
-
-    sarif = {
-        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
-        "version": "2.1.0",
-        "runs": [{
-            "tool": {
-                "driver": {
-                    "name": "SecOps MCP Cross-Layer Triage",
-                    "version": "2.0.0",
-                    "rules": list(rules_map.values()),
-                }
-            },
-            "results": results,
-        }],
-    }
-    out_path.write_text(json.dumps(sarif, indent=2), encoding="utf-8")
 
 
 def generate_executive_pdf(repo_name: str, triage: dict[str, Any], maturity: dict[str, Any], out_dir: Path) -> None:
@@ -434,10 +532,11 @@ def generate_executive_pdf(repo_name: str, triage: dict[str, Any], maturity: dic
     pdf.cell(0, 10, f"Executive DevSecOps & OWASP DSOMM Report: {repo_name}", ln=True)
     pdf.set_font("Helvetica", "", 10)
     pdf.set_text_color(90, 90, 90)
-    pdf.cell(0, 6, "Finding-Aware Pre-Ingestion MCP Correlation & Root-Cause Triage", ln=True)
+    pdf.cell(0, 6, "Finding-Aware Pre-Ingestion MCP Correlation & Selective Root-Cause Triage", ln=True)
     pdf.ln(3)
 
     pb = triage["priority_breakdown"]
+    sb = triage["severity_breakdown"]
     dsomm = maturity["owasp_dsomm"]
     pdf.set_text_color(20, 20, 20)
     pdf.set_font("Helvetica", "B", 12)
@@ -445,9 +544,10 @@ def generate_executive_pdf(repo_name: str, triage: dict[str, Any], maturity: dic
     pdf.set_font("Helvetica", "", 10)
     for line in [
         f"- Overall OWASP DSOMM Maturity Score: {dsomm['Overall_Pct']}%",
-        f"- Root-Cause Consolidation: {triage['raw_count']} raw alerts -> {triage['triaged_count']} unique root issues ({triage['noise_reduction_pct']}% noise reduction)",
+        f"- Selective Consolidation: {triage['raw_count']} raw alerts -> {triage['triaged_count']} triaged issues ({triage['noise_reduction_pct']}% noise reduction)",
         f"- Confirmed Cross-Layer Toxic Paths (SAST + Live DAST CWE Match): {triage['confirmed_toxic_paths']}",
-        f"- Priority Queue: P0 (Blocker): {pb['P0']}  |  P1 (Exploitable High): {pb['P1']}  |  P2 (Static High): {pb['P2']}  |  P3 (Backlog): {pb['P3']}",
+        f"- Priority Queue: P0: {pb['P0']} | P1: {pb['P1']} | P2: {pb['P2']} | P3: {pb['P3']}",
+        f"- Severities: Critical: {sb['Critical']} | High: {sb['High']} | Medium: {sb['Medium']} | Low: {sb['Low']} | Info: {sb['Informational']}",
     ]:
         pdf.cell(0, 6, line, ln=True)
     pdf.ln(2)
@@ -458,11 +558,11 @@ def generate_executive_pdf(repo_name: str, triage: dict[str, Any], maturity: dic
 
     pdf.add_page()
     pdf.set_font("Helvetica", "B", 12)
-    pdf.cell(0, 8, "3. Top Prioritized Root Issues & Remediation Roadmap", ln=True)
+    pdf.cell(0, 8, "3. Top Prioritized Issues & Remediation Roadmap", ln=True)
     pdf.set_font("Helvetica", "", 10)
     for idx, f in enumerate(triage["findings"][:12], 1):
         safe_title = f["title"].encode("latin-1", "replace").decode("latin-1")
-        pdf.multi_cell(0, 5.5, f"{idx}. [{f['priority']}] {safe_title} - {f['rationale']}")
+        pdf.multi_cell(0, 5.5, f"{idx}. [{f['priority']} | {f['severity']}] {safe_title} - {f['rationale']}")
         pdf.ln(1)
 
     pdf.output(str(out_dir / "management-maturity-report.pdf"))
@@ -472,11 +572,11 @@ if mcp:
 
     @mcp.tool()
     def triage_staged_artifacts(stage_dir: str, gate_threshold: str = "P0") -> dict[str, Any]:
-        """Parses, groups, correlates, and scores staged scanner outputs across all 6 layers."""
-        raw = parse_staged_artifacts(Path(stage_dir))
-        triage = correlate_and_prioritize(raw)
+        """Parses, selectively groups, correlates, and scores staged scanner outputs."""
+        raw, gov = parse_staged_artifacts(Path(stage_dir))
+        triage = correlate_and_prioritize(raw, gov)
         maturity = compute_dsomm_scores(
-            triage, {"sast", "sca", "container", "iac", "scorecard", "dast", "threat-model", "mcp-gate"}
+            triage, {"sast", "sca", "container", "iac", "scorecard", "dast", "threat-model", "mcp-gate"}, gov
         )
         pb = triage["priority_breakdown"]
         gate_failed = (gate_threshold == "P0" and pb["P0"] > 0) or (
@@ -484,7 +584,7 @@ if mcp:
         )
         return {
             "gate_status": "FAIL" if gate_failed else "PASS",
-            "summary": {k: v for k, v in triage.items() if k != "findings"},
+            "summary": {k: v for k, v in triage.items() if k not in ("findings", "audit_log")},
             "maturity": maturity,
         }
 
@@ -501,18 +601,18 @@ def main() -> None:
         out_path = Path(args.out_dir)
         out_path.mkdir(parents=True, exist_ok=True)
 
-        raw = parse_staged_artifacts(Path(args.stage_dir))
-        triage = correlate_and_prioritize(raw)
+        raw, gov = parse_staged_artifacts(Path(args.stage_dir))
+        triage = correlate_and_prioritize(raw, gov)
         maturity = compute_dsomm_scores(
-            triage, {"sast", "sca", "container", "iac", "scorecard", "dast", "threat-model", "mcp-gate"}
+            triage, {"sast", "sca", "container", "iac", "scorecard", "dast", "threat-model", "mcp-gate"}, gov
         )
 
         export_defectdojo_generic_json(triage["findings"], out_path / "defectdojo-pretriaged.json")
-        export_grouped_sarif(triage["findings"], out_path / "mcp-triage.sarif")
+        (out_path / "triage-audit-log.json").write_text(json.dumps(triage["audit_log"], indent=2), encoding="utf-8")
 
         report = {
             "repository": args.repo_name,
-            "summary": {k: v for k, v in triage.items() if k != "findings"},
+            "summary": {k: v for k, v in triage.items() if k not in ("findings", "audit_log")},
             "maturity": maturity,
         }
         (out_path / "mcp-evaluation-report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
