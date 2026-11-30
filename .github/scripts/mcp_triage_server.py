@@ -62,6 +62,8 @@ def parse_staged_artifacts(stage_dir: Path) -> list[dict[str, Any]]:
                         cwe = _normalize_cwe(rule_id)
                     level = res.get("level", "warning")
                     sev = {"error": "High", "warning": "Medium", "note": "Low"}.get(level, "Medium")
+                    if default_layer == "code-layer" and cwe in WEB_EXPLOITABLE_CWES and sev == "Medium":
+                        sev = "High"
                     loc = (res.get("locations") or [{}])[0].get("physicalLocation", {})
                     file_path = loc.get("artifactLocation", {}).get("uri", "")
                     line = loc.get("region", {}).get("startLine", 1)
@@ -230,9 +232,6 @@ def correlate_and_prioritize(findings: list[dict[str, Any]]) -> dict[str, Any]:
         grouped[key] = item
 
     triaged_list = sorted(grouped.values(), key=lambda x: (x["priority"], -x["occurrences"]))
-    for f in triaged_list:
-        if f["occurrences"] > 1:
-            f["title"] = f"{f['title']} ({f['occurrences']} grouped occurrences)"
 
     toxic_paths = sum(1 for f in triaged_list if f["toxic_path"])
     layer_breakdown: dict[str, int] = {}
@@ -256,27 +255,29 @@ def compute_dsomm_scores(triage_summary: dict[str, Any], enabled_layers: set[str
     """
     Finding-Aware Scoped 8-Axis OWASP DSOMM Maturity Scoring:
     - 50% Control Coverage (L1-L3): Earned by active automated security controls in CI.
-    - 50% Empirical Hygiene (L3-L5): Earned by low open P0/P1/P2 root-issue density per axis.
+    - 50% Empirical Hygiene (L3-L5): Penalizes open P0, P1, P2, and P3 root issues per layer.
     """
     findings = triage_summary["findings"]
     pb = triage_summary["priority_breakdown"]
 
-    def _layer_crit_high(layer_name: str) -> int:
-        return sum(1 for f in findings if f["layer"] == layer_name and f["severity"] in ("Critical", "High"))
-
-    def _hygiene_score(crit_high_count: int, p0_penalty: int = 0) -> float:
-        base = 50.0 - min(crit_high_count * 3.0, 35.0) - min(p0_penalty * 10.0, 15.0)
-        return max(5.0, round(base, 1))
+    def _layer_hygiene(layer_name: str, extra_p0: int = 0) -> float:
+        layer_items = [f for f in findings if f["layer"] == layer_name]
+        p0_cnt = sum(1 for f in layer_items if f["priority"] == "P0") + extra_p0
+        p1_cnt = sum(1 for f in layer_items if f["priority"] == "P1")
+        p2_cnt = sum(1 for f in layer_items if f["priority"] == "P2")
+        p3_cnt = sum(1 for f in layer_items if f["priority"] == "P3")
+        penalty = min(p0_cnt * 15.0 + p1_cnt * 6.0 + p2_cnt * 2.5 + p3_cnt * 1.0, 45.0)
+        return max(5.0, round(50.0 - penalty, 1))
 
     axes_pct = {
-        "Static_Depth_Apps": round((50.0 if "sast" in enabled_layers else 0.0) + _hygiene_score(_layer_crit_high("code-layer"), pb["P0"]), 1),
-        "Static_Depth_Infra": round((50.0 if "iac" in enabled_layers else 0.0) + _hygiene_score(_layer_crit_high("iac-cicd-layer")), 1),
-        "Dynamic_Depth_Apps": round((50.0 if "dast" in enabled_layers else 0.0) + _hygiene_score(_layer_crit_high("runtime-layer"), pb["P0"]), 1),
-        "Dynamic_Depth_Container": round((50.0 if "container" in enabled_layers else 0.0) + _hygiene_score(_layer_crit_high("container-layer")), 1),
-        "Patch_Management_SCA": round((50.0 if "sca" in enabled_layers else 0.0) + _hygiene_score(_layer_crit_high("dependency-layer")), 1),
-        "Build_And_Source_Control": round((50.0 if "scorecard" in enabled_layers else 0.0) + _hygiene_score(_layer_crit_high("governance-posture")), 1),
-        "Design_Threat_Modeling": round((50.0 if "threat-model" in enabled_layers else 20.0) + (35.0 if pb["P0"] == 0 else 15.0), 1),
-        "Consolidation_And_Gate": round(50.0 + (50.0 if pb["P0"] == 0 else 20.0), 1),
+        "Static_Depth_Apps": round((50.0 if "sast" in enabled_layers else 0.0) + _layer_hygiene("code-layer"), 1),
+        "Static_Depth_Infra": round((50.0 if "iac" in enabled_layers else 0.0) + _layer_hygiene("iac-cicd-layer"), 1),
+        "Dynamic_Depth_Apps": round((50.0 if "dast" in enabled_layers else 0.0) + _layer_hygiene("runtime-layer"), 1),
+        "Dynamic_Depth_Container": round((50.0 if "container" in enabled_layers else 0.0) + _layer_hygiene("container-layer"), 1),
+        "Patch_Management_SCA": round((50.0 if "sca" in enabled_layers else 0.0) + _layer_hygiene("dependency-layer"), 1),
+        "Build_And_Source_Control": round((50.0 if "scorecard" in enabled_layers else 0.0) + _layer_hygiene("governance-posture"), 1),
+        "Design_Threat_Modeling": round((50.0 if "threat-model" in enabled_layers else 20.0) + (30.0 if (pb["P0"] + pb["P1"]) == 0 else 10.0), 1),
+        "Consolidation_And_Gate": round(50.0 + (50.0 if pb["P0"] == 0 else 15.0), 1),
     }
     dsomm_overall = round(sum(axes_pct.values()) / len(axes_pct), 2)
     axes_levels = {k: max(1, min(5, round(v / 20.0))) for k, v in axes_pct.items()}
