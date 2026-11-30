@@ -19,7 +19,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download Latest DAST & Security Artifacts
+      - name: Download Latest Static & DAST Artifacts
         uses: actions/github-script@v7
         with:
           script: |
@@ -28,12 +28,12 @@ jobs:
             const artifacts = await github.rest.actions.listArtifactsForRepo({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              per_page: 20
+              per_page: 25
             });
             const seen = new Set();
             for (const art of artifacts.data.artifacts) {
               if (art.expired || seen.has(art.name)) continue;
-              if (art.name.includes('dast-report') || art.name.includes('sbom') || art.name.includes('scan')) {
+              if (art.name.includes('static-scan-reports') || art.name.includes('dast-report')) {
                 seen.add(art.name);
                 const zip = await github.rest.actions.downloadArtifact({
                   owner: context.repo.owner,
@@ -43,6 +43,7 @@ jobs:
                 });
                 const zipPath = `staged-artifacts/${art.name}.zip`;
                 fs.writeFileSync(zipPath, Buffer.from(zip.data));
+                console.log(`Downloaded ${art.name}`);
               }
             }
 
@@ -50,6 +51,9 @@ jobs:
         run: |
           cd staged-artifacts
           for z in *.zip; do [ -f "$z" ] && unzip -o -q "$z" || true; done
+
+      - name: Install PDF & Heatmap Reporting Dependencies
+        run: pip install --quiet matplotlib fpdf2
 
       - name: Run MCP Cross-Layer Triage & OWASP SAMM/DSOMM Scorer
         id: mcp
@@ -83,7 +87,7 @@ jobs:
               out.write(md)
           EOF
 
-      - name: Upload Thesis Benchmark CSV & Evaluation JSON
+      - name: Upload Executive PDF, Heatmap & Benchmark Metrics
         if: always() && hashFiles('mcp-triage-out/benchmark-metrics.csv') != ''
         uses: actions/upload-artifact@v4
         with:
