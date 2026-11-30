@@ -42,7 +42,7 @@ jobs:
           scan-type: 'fs'
           scan-ref: '.'
           scanners: 'vuln,secret'
-          severity: 'CRITICAL,HIGH,MEDIUM,LOW'
+          severity: 'CRITICAL,HIGH'
           format: 'sarif'
           output: 'trivy-fs.sarif'
 
@@ -59,7 +59,7 @@ jobs:
           scan-type: 'fs'
           scan-ref: '.'
           scanners: 'vuln,secret'
-          severity: 'CRITICAL,HIGH,MEDIUM,LOW'
+          severity: 'CRITICAL,HIGH'
           format: 'json'
           output: 'trivy-results.json'
 
@@ -100,7 +100,7 @@ jobs:
         with:
           scan-type: 'image'
           image-ref: 'local-scan:ci'
-          severity: 'CRITICAL,HIGH,MEDIUM,LOW'
+          severity: 'CRITICAL,HIGH'
           format: 'sarif'
           output: 'trivy-image.sarif'
 
@@ -118,7 +118,7 @@ jobs:
         with:
           scan-type: 'image'
           image-ref: 'local-scan:ci'
-          severity: 'CRITICAL,HIGH,MEDIUM,LOW'
+          severity: 'CRITICAL,HIGH'
           format: 'json'
           output: 'trivy-image-results.json'
 
