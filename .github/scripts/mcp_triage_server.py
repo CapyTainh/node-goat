@@ -232,7 +232,7 @@ def parse_staged_artifacts(stage_dir: Path) -> tuple[list[dict[str, Any]], dict[
                     for i in (alert.get("instances") or [])[:15]
                     if isinstance(i, dict)
                 })
-                refs = [u.strip() for u in clean_html(alert.get("reference") or "").split() if u.startswith("http")][:5]
+                refs = [u.strip() for u in _clean_html(alert.get("reference") or "").split() if u.startswith("http")][:5]
                 if cwe.isdigit() and int(cwe) > 0:
                     refs.append(f"https://cwe.mitre.org/data/definitions/{cwe}.html")
 
