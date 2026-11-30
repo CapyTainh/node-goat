@@ -57,7 +57,7 @@ def _severity_from_sarif(level: str, sec_sev: Any) -> str:
 def parse_staged_artifacts(stage_dir: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """
     Parses raw SARIF and JSON artifacts across scanner layers.
-    - Extracts full rule help, descriptions, mitigation, and reference URLs.
+    - Extracts full rule help, descriptions, mitigation, and reference URLs safely (null-guarded).
     - Separates OpenSSF Scorecard governance checks into posture metrics (no misplaced code tickets).
     """
     findings: list[dict[str, Any]] = []
@@ -71,14 +71,16 @@ def parse_staged_artifacts(stage_dir: Path) -> tuple[list[dict[str, Any]], dict[
     ]:
         for path in stage_dir.rglob(pattern):
             data = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
-            for run in data.get("runs", []):
-                rules = {r["id"]: r for r in run.get("tool", {}).get("driver", {}).get("rules", []) if "id" in r}
-                for res in run.get("results", []):
-                    rule_id = res.get("ruleId", "UNKNOWN")
-                    rule_meta = rules.get(rule_id, {})
-                    props = rule_meta.get("properties", {})
-                    tags = props.get("tags", [])
-                    raw_msg = res.get("message", {}).get("text", rule_id).splitlines()[0]
+            for run in data.get("runs") or []:
+                driver_rules = ((run.get("tool") or {}).get("driver") or {}).get("rules") or []
+                rules = {r["id"]: r for r in driver_rules if isinstance(r, dict) and "id" in r}
+                for res in run.get("results") or []:
+                    rule_id = res.get("ruleId") or "UNKNOWN"
+                    rule_meta = rules.get(rule_id) or {}
+                    props = rule_meta.get("properties") or {}
+                    tags = props.get("tags") or []
+                    msg_text = (res.get("message") or {}).get("text") or rule_id
+                    raw_msg = msg_text.splitlines()[0] if msg_text else rule_id
 
                     if default_layer == "governance-posture":
                         governance_checks.append({
@@ -88,25 +90,27 @@ def parse_staged_artifacts(stage_dir: Path) -> tuple[list[dict[str, Any]], dict[
                         })
                         continue
 
-                    cwe = next((_normalize_cwe(t) for t in tags if "cwe-" in t.lower()), "")
+                    cwe = next((_normalize_cwe(t) for t in tags if "cwe-" in str(t).lower()), "")
                     if not cwe:
                         cwe = _normalize_cwe(rule_id)
 
-                    level = res.get("level", "warning")
+                    level = res.get("level") or "warning"
                     sev = _severity_from_sarif(level, props.get("security-severity"))
                     if default_layer == "code-layer" and cwe in WEB_EXPLOITABLE_CWES and sev in ("Medium", "Low"):
                         sev = "High"
 
-                    loc = (res.get("locations") or [{}])[0].get("physicalLocation", {})
-                    file_path = loc.get("artifactLocation", {}).get("uri", "")
-                    line = loc.get("region", {}).get("startLine", 1)
+                    locations = res.get("locations") or [{}]
+                    first_loc = locations[0] if locations and isinstance(locations[0], dict) else {}
+                    loc = first_loc.get("physicalLocation") or {}
+                    file_path = (loc.get("artifactLocation") or {}).get("uri") or ""
+                    line = (loc.get("region") or {}).get("startLine") or 1
 
                     full_desc = (
-                        rule_meta.get("fullDescription", {}).get("text")
-                        or rule_meta.get("shortDescription", {}).get("text")
+                        (rule_meta.get("fullDescription") or {}).get("text")
+                        or (rule_meta.get("shortDescription") or {}).get("text")
                         or raw_msg
                     )
-                    help_text = rule_meta.get("help", {}).get("text") or ""
+                    help_text = (rule_meta.get("help") or {}).get("text") or ""
                     help_uri = rule_meta.get("helpUri") or ""
                     refs = [help_uri] if help_uri else []
                     if cwe.isdigit():
@@ -137,14 +141,14 @@ def parse_staged_artifacts(stage_dir: Path) -> tuple[list[dict[str, Any]], dict[
     ]:
         for path in stage_dir.rglob(pattern):
             data = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
-            for result in data.get("Results", []):
-                target = result.get("Target", "")
-                for vuln in result.get("Vulnerabilities", []):
-                    cve = vuln.get("VulnerabilityID", "")
-                    pkg = vuln.get("PkgName", "")
-                    installed = vuln.get("InstalledVersion", "")
-                    fixed = vuln.get("FixedVersion", "")
-                    sev = vuln.get("Severity", "MEDIUM").capitalize()
+            for result in data.get("Results") or []:
+                target = result.get("Target") or ""
+                for vuln in result.get("Vulnerabilities") or []:
+                    cve = vuln.get("VulnerabilityID") or ""
+                    pkg = vuln.get("PkgName") or ""
+                    installed = vuln.get("InstalledVersion") or ""
+                    fixed = vuln.get("FixedVersion") or ""
+                    sev = (vuln.get("Severity") or "MEDIUM").capitalize()
                     if sev not in ("Critical", "High", "Medium", "Low", "Informational"):
                         sev = "Medium"
                     cwes = vuln.get("CweIDs") or []
@@ -166,7 +170,7 @@ def parse_staged_artifacts(stage_dir: Path) -> tuple[list[dict[str, Any]], dict[
                         "layer": layer,
                         "tool": "Trivy",
                         "rule_id": cve,
-                        "title": f"{prefix} {cve}: {vuln.get('Title', cve)[:110]}",
+                        "title": f"{prefix} {cve}: {(vuln.get('Title') or cve)[:110]}",
                         "severity": "Critical" if is_mal else sev,
                         "cwe": cwe,
                         "cve": cve,
@@ -175,7 +179,7 @@ def parse_staged_artifacts(stage_dir: Path) -> tuple[list[dict[str, Any]], dict[
                         "line": 1,
                         "endpoints": [],
                         "malware": is_mal,
-                        "detail_text": vuln.get("Description", vuln.get("Title", cve)),
+                        "detail_text": vuln.get("Description") or vuln.get("Title") or cve,
                         "remediation_text": fix_advice,
                         "references": list(dict.fromkeys(refs)),
                     })
@@ -185,17 +189,20 @@ def parse_staged_artifacts(stage_dir: Path) -> tuple[list[dict[str, Any]], dict[
         raw_ckv = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
         reports = raw_ckv if isinstance(raw_ckv, list) else [raw_ckv]
         for rep in reports:
-            for check in rep.get("results", {}).get("failed_checks", []):
-                cid = check.get("check_id", "CKV_UNKNOWN")
+            if not isinstance(rep, dict):
+                continue
+            for check in (rep.get("results") or {}).get("failed_checks") or []:
+                cid = check.get("check_id") or "CKV_UNKNOWN"
                 is_secret = "SECRET" in cid.upper()
                 guideline = check.get("guideline") or ""
-                fpath = check.get("file_path", "").lstrip("/")
-                fline = (check.get("file_line_range") or [1])[0]
+                fpath = (check.get("file_path") or "").lstrip("/")
+                line_range = check.get("file_line_range") or [1]
+                fline = line_range[0] if line_range else 1
                 findings.append({
                     "layer": "iac-cicd-layer",
                     "tool": "Checkov",
                     "rule_id": cid,
-                    "title": f"[{'Secret' if is_secret else 'IaC'}] {check.get('check_name', cid)}",
+                    "title": f"[{'Secret' if is_secret else 'IaC'}] {check.get('check_name') or cid}",
                     "severity": "High" if is_secret else "Medium",
                     "cwe": "798" if is_secret else "",
                     "cve": "",
@@ -204,7 +211,7 @@ def parse_staged_artifacts(stage_dir: Path) -> tuple[list[dict[str, Any]], dict[
                     "line": fline,
                     "endpoints": [],
                     "malware": False,
-                    "detail_text": f"Checkov policy `{cid}` failed in `{fpath}` (line {fline}): {check.get('check_name', cid)}.",
+                    "detail_text": f"Checkov policy `{cid}` failed in `{fpath}` (line {fline}): {check.get('check_name') or cid}.",
                     "remediation_text": f"Follow Checkov guideline for `{cid}` to harden `{fpath}` at line {fline}.",
                     "references": [guideline] if guideline else [],
                 })
@@ -213,26 +220,27 @@ def parse_staged_artifacts(stage_dir: Path) -> tuple[list[dict[str, Any]], dict[
     for path in stage_dir.rglob("zap-report.json"):
         zap = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
         risk_map = {"3": "High", "2": "Medium", "1": "Low", "0": "Informational"}
-        for site in zap.get("site", []):
-            for alert in site.get("alerts", []):
-                risk = str(alert.get("riskcode", "1"))
-                conf = str(alert.get("confidence", "2"))
+        for site in zap.get("site") or []:
+            for alert in site.get("alerts") or []:
+                risk = str(alert.get("riskcode") or "1")
+                conf = str(alert.get("confidence") or "2")
                 if conf == "1":
                     continue
-                cwe = _normalize_cwe(alert.get("cweid", ""))
+                cwe = _normalize_cwe(alert.get("cweid") or "")
                 endpoints = list({
                     f"{i.get('method', 'GET')} {i.get('uri', '/')}"
-                    for i in alert.get("instances", [])[:15]
+                    for i in (alert.get("instances") or [])[:15]
+                    if isinstance(i, dict)
                 })
-                refs = [u.strip() for u in clean_html(alert.get("reference", "")).split() if u.startswith("http")][:5]
+                refs = [u.strip() for u in clean_html(alert.get("reference") or "").split() if u.startswith("http")][:5]
                 if cwe.isdigit() and int(cwe) > 0:
                     refs.append(f"https://cwe.mitre.org/data/definitions/{cwe}.html")
 
                 findings.append({
                     "layer": "runtime-layer",
                     "tool": "OWASP ZAP",
-                    "rule_id": f"ZAP-{alert.get('pluginid', '0')}",
-                    "title": f"[DAST] {alert.get('name', 'ZAP Alert')}",
+                    "rule_id": f"ZAP-{alert.get('pluginid') or '0'}",
+                    "title": f"[DAST] {alert.get('name') or 'ZAP Alert'}",
                     "severity": risk_map.get(risk, "Medium"),
                     "cwe": cwe if (cwe.isdigit() and int(cwe) > 0) else "",
                     "cve": "",
@@ -241,8 +249,8 @@ def parse_staged_artifacts(stage_dir: Path) -> tuple[list[dict[str, Any]], dict[
                     "line": 1,
                     "endpoints": endpoints,
                     "malware": False,
-                    "detail_text": _clean_html(alert.get("desc", alert.get("name", ""))),
-                    "remediation_text": _clean_html(alert.get("solution", "")) or "Apply recommended HTTP/runtime hardening.",
+                    "detail_text": _clean_html(alert.get("desc") or alert.get("name") or ""),
+                    "remediation_text": _clean_html(alert.get("solution") or "") or "Apply recommended HTTP/runtime hardening.",
                     "references": list(dict.fromkeys(refs)),
                 })
 
@@ -268,10 +276,6 @@ def correlate_and_prioritize(findings: list[dict[str, Any]], gov_summary: dict[s
     merge_events: list[dict[str, Any]] = []
 
     for item in findings:
-        # Selective grouping key:
-        # 1. Container/SCA CVEs -> group by (layer + cve) to collapse multi-package OS duplicates
-        # 2. Runtime DAST alerts -> group by (layer + rule_id) to collapse multi-endpoint duplicates
-        # 3. Code SAST & IaC -> DO NOT group across lines; key by (layer + rule_id + file_path + line)
         if item["layer"] in ("container-layer", "dependency-layer") and item["cve"]:
             key = f"{item['layer']}|{item['cve']}"
             group_reason = f"Shared CVE `{item['cve']}` across multiple sub-packages in `{item['layer']}`"
@@ -305,7 +309,6 @@ def correlate_and_prioritize(findings: list[dict[str, Any]], gov_summary: dict[s
 
         is_toxic_path = bool(item["cwe"] and item["cwe"] in dast_cwes and item["cwe"] in sast_cwes)
 
-        # Separate Contextual Priority (P0-P3) from Technical Severity (Critical..Informational)
         if item["malware"] or is_toxic_path:
             priority = "P0"
             item["severity"] = "Critical"
