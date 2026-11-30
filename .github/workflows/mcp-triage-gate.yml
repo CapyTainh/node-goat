@@ -13,7 +13,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-      security-events: write
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -64,17 +63,11 @@ jobs:
             --repo-name "node-goat" \
             --gate-threshold "P0"
 
-      - name: Upload Grouped & Prioritized SARIF to GitHub Code Scanning
-        if: always() && hashFiles('mcp-triage-out/mcp-triage.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
-        with:
-          sarif_file: mcp-triage-out/mcp-triage.sarif
-          category: mcp-prioritized-triage
-
       - name: Import Deduplicated & Prioritized Findings to DefectDojo
         if: always() && hashFiles('mcp-triage-out/defectdojo-pretriaged.json') != ''
         run: |
-          curl -i --fail-with-body -X POST "${{ secrets.DEFECTDOJO_URL }}/api/v2/reimport-scan/" \
+          curl -i --fail-with-body --retry 3 --retry-delay 15 --retry-all-errors \
+            -X POST "${{ secrets.DEFECTDOJO_URL }}/api/v2/reimport-scan/" \
             -H "Authorization: Token ${{ secrets.DEFECTDOJO_TOKEN }}" \
             -F "scan_type=Generic Findings Import" \
             -F "test_title=MCP Deduplicated & Prioritized Triage" \
@@ -99,7 +92,7 @@ jobs:
           md = f"""## SecOps MCP Triage & OWASP DSOMM Scorecard (`{rep['repository']}`)
           | Metric | Value |
           | :--- | :--- |
-          | **Raw vs. Grouped Root Issues** | {s['raw_count']} -> {s['triaged_count']} (**{s['noise_reduction_pct']}% noise reduction**) |
+          | **Raw vs. Selectively Grouped Issues** | {s['raw_count']} -> {s['triaged_count']} (**{s['noise_reduction_pct']}% noise reduction**) |
           | **Confirmed Cross-Layer Toxic Paths** | **{s['confirmed_toxic_paths']}** |
           | **Priority Breakdown** | `P0`: {pb['P0']} \| `P1`: {pb['P1']} \| `P2`: {pb['P2']} \| `P3`: {pb['P3']} |
           | **OWASP DSOMM Overall Maturity** | **{m['owasp_dsomm']['Overall_Pct']}%** |
@@ -108,7 +101,7 @@ jobs:
               out.write(md)
           EOF
 
-      - name: Upload Executive PDF, Heatmap & Benchmark Metrics
+      - name: Upload Executive PDF, Audit Log & Benchmark Metrics
         if: always() && hashFiles('mcp-triage-out/benchmark-metrics.csv') != ''
         uses: actions/upload-artifact@v4
         with:
