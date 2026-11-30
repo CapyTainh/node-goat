@@ -104,7 +104,7 @@ jobs:
           format: 'json'
           output: 'trivy-image-results.json'
 
-      # --- 4. Checkov (Native GitHub SARIF + JSON for MCP) ---
+      # --- 4. Checkov (Enriched Native GitHub SARIF + JSON for MCP) ---
       - name: Checkov IaC, Dockerfile & CI/CD Scan
         uses: bridgecrewio/checkov-action@v12
         with:
@@ -112,6 +112,34 @@ jobs:
           output_format: sarif,json
           output_file_path: checkov-reports
           soft_fail: true
+
+      - name: Enrich Checkov SARIF Severities for GitHub Code Scanning
+        if: always() && hashFiles('checkov-reports/results_sarif.sarif') != ''
+        run: |
+          python3 - << 'EOF'
+          import json
+
+          sarif_path = "checkov-reports/results_sarif.sarif"
+          sarif = json.load(open(sarif_path, encoding="utf-8"))
+
+          for run in sarif.get("runs") or []:
+              for rule in ((run.get("tool") or {}).get("driver") or {}).get("rules") or []:
+                  rid = (rule.get("id") or "").upper()
+                  desc = ((rule.get("shortDescription") or {}).get("text") or "").lower()
+                  props = rule.setdefault("properties", {})
+
+                  if "SECRET" in rid or "PRIVILEGED" in desc or "HOST" in desc:
+                      props["security-severity"] = "9.1"   # Critical
+                  elif "ROOT" in desc or "USER" in desc or "SUDO" in desc or "ADD" in desc:
+                      props["security-severity"] = "7.5"   # High
+                  elif "HEALTHCHECK" in desc or "UPDATE" in desc or "PIN" in desc:
+                      props["security-severity"] = "3.5"   # Low
+                  else:
+                      props["security-severity"] = "5.3"   # Medium
+
+          with open(sarif_path, "w", encoding="utf-8") as out:
+              json.dump(sarif, out, indent=2)
+          EOF
 
       - name: Upload Checkov SARIF to GitHub Code Scanning
         if: always() && hashFiles('checkov-reports/results_sarif.sarif') != ''
