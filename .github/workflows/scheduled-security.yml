@@ -12,6 +12,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      security-events: write
       id-token: write
       issues: read
       pull-requests: read
@@ -22,7 +23,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # --- 1. GitHub CodeQL (Semantic SAST -> Staged for MCP) ---
+      # --- 1. GitHub CodeQL (Native GitHub SARIF + Staged for MCP) ---
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v3
         with:
@@ -31,17 +32,34 @@ jobs:
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v3
         with:
-          upload: false
+          upload: true
           output: sarif-results
 
-      # --- 2. Trivy Filesystem (SCA, Secrets & CycloneDX SBOM) ---
-      - name: Trivy Filesystem Scan
+      # --- 2. Trivy Filesystem (Native GitHub SARIF + JSON for MCP + CycloneDX SBOM) ---
+      - name: Trivy Filesystem Scan (SARIF for GitHub)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: 'fs'
           scan-ref: '.'
           scanners: 'vuln,secret'
-          severity: 'CRITICAL,HIGH'
+          severity: 'CRITICAL,HIGH,MEDIUM,LOW'
+          format: 'sarif'
+          output: 'trivy-fs.sarif'
+
+      - name: Upload Trivy FS SARIF to GitHub Code Scanning
+        if: always() && hashFiles('trivy-fs.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-fs.sarif
+          category: trivy-fs
+
+      - name: Trivy Filesystem Scan (JSON for MCP)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          scanners: 'vuln,secret'
+          severity: 'CRITICAL,HIGH,MEDIUM,LOW'
           format: 'json'
           output: 'trivy-results.json'
 
@@ -75,27 +93,52 @@ jobs:
         continue-on-error: true
         run: docker build -t local-scan:ci .
 
-      - name: Trivy Container Image Scan
+      - name: Trivy Container Image Scan (SARIF for GitHub)
         if: steps.check_docker.outputs.exists == 'true'
         continue-on-error: true
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: 'image'
           image-ref: 'local-scan:ci'
-          severity: 'CRITICAL,HIGH'
+          severity: 'CRITICAL,HIGH,MEDIUM,LOW'
+          format: 'sarif'
+          output: 'trivy-image.sarif'
+
+      - name: Upload Trivy Container SARIF to GitHub Code Scanning
+        if: always() && hashFiles('trivy-image.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-image
+
+      - name: Trivy Container Image Scan (JSON for MCP)
+        if: steps.check_docker.outputs.exists == 'true'
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: 'image'
+          image-ref: 'local-scan:ci'
+          severity: 'CRITICAL,HIGH,MEDIUM,LOW'
           format: 'json'
           output: 'trivy-image-results.json'
 
-      # --- 4. Checkov (Dockerfiles, Terraform, Pulumi IaC & GitHub Workflows) ---
+      # --- 4. Checkov (Native GitHub SARIF + JSON for MCP) ---
       - name: Checkov IaC, Dockerfile & CI/CD Scan
         uses: bridgecrewio/checkov-action@v12
         with:
           directory: .
-          output_format: json
+          output_format: sarif,json
           output_file_path: checkov-reports
           soft_fail: true
 
-      # --- 5. OpenSSF Scorecard (CI/CD Top 10 & Supply Chain Posture) ---
+      - name: Upload Checkov SARIF to GitHub Code Scanning
+        if: always() && hashFiles('checkov-reports/results_sarif.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: checkov-reports/results_sarif.sarif
+          category: checkov
+
+      # --- 5. OpenSSF Scorecard (Staged for MCP DSOMM Governance Scoring Only - Not Uploaded to Code Scanning) ---
       - name: OpenSSF Scorecard Analysis
         if: github.event_name != 'pull_request'
         continue-on-error: true
@@ -105,7 +148,7 @@ jobs:
           results_format: sarif
           publish_results: false
 
-      # --- 6. Stage All Raw Reports for MCP Pre-Ingestion Deduplication & Correlation ---
+      # --- 6. Stage All Raw Reports for MCP Pre-Ingestion Correlation & DefectDojo Ingestion ---
       - name: Upload Raw Scanner Reports for MCP Cross-Layer Correlation
         if: always()
         uses: actions/upload-artifact@v4
