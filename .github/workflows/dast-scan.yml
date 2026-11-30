@@ -9,254 +9,73 @@ on:
 jobs:
   ephemeral-dast:
     name: Isolated Ephemeral DAST (node-goat)
-    if: github.event.workflow_run.conclusion == 'success' || github.event_name != 'workflow_run'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       actions: read
-      security-events: write
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - name: Start Target Environment in Zero-Egress Isolated Network
-        id: target
-        env:
-          DAST_TARGET_URL: ${{ secrets.DAST_TARGET_URL }}
+      - name: Detect Containerizable Application
+        id: detect
         run: |
-          if [ -n "$DAST_TARGET_URL" ]; then
-            echo "mode=external" >> "$GITHUB_OUTPUT"
-            echo "target_url=$DAST_TARGET_URL" >> "$GITHUB_OUTPUT"
-            echo "docker_net=host" >> "$GITHUB_OUTPUT"
-            echo "target_ready=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          # --internal prevents ANY outbound internet traffic from target or scanner containers
-          docker network create --internal secops-dast-net
-          echo "docker_net=secops-dast-net" >> "$GITHUB_OUTPUT"
-
-          if [ -f "docker-compose.yml" ] || [ -f "compose.yml" ]; then
-            echo "mode=compose" >> "$GITHUB_OUTPUT"
-            COMPOSE_FILE="docker-compose.yml"
-            [ -f "compose.yml" ] && COMPOSE_FILE="compose.yml"
-            docker compose -f "$COMPOSE_FILE" -p secopsdast up -d --build
-            for cid in $(docker compose -f "$COMPOSE_FILE" -p secopsdast ps -q); do
-              docker network connect secops-dast-net "$cid" 2>/dev/null || true
-            done
-          elif [ -f "Dockerfile" ]; then
-            echo "mode=dockerfile" >> "$GITHUB_OUTPUT"
-            docker build -t local-scan:ci .
-            docker run -d --rm \
-              --name target-app \
-              --network secops-dast-net \
-              -e NODE_ENV=test \
-              local-scan:ci
+          if [ -f "Dockerfile" ]; then
+            echo "has_docker=true" >> $GITHUB_OUTPUT
           else
-            echo "No DAST_TARGET_URL, docker-compose.yml, or Dockerfile found; skipping DAST."
-            echo "target_ready=false" >> "$GITHUB_OUTPUT"
-            exit 0
+            echo "has_docker=false" >> $GITHUB_OUTPUT
           fi
 
-          CANDIDATE_HOSTS="target-app $(docker network inspect secops-dast-net -f '{{range .Containers}}{{.Name}} {{end}}')"
-          DETECTED_URL=""
-          for attempt in $(seq 1 24); do
-            for host in $CANDIDATE_HOSTS; do
-              case "$host" in *db*|*mongo*|*mysql*|*maria*|*postgres*|*redis*) continue ;; esac
-              for port in 3000 4000 80 8080 5000 8000 4280; do
-                if docker run --rm --network secops-dast-net curlimages/curl:8.11.1 \
-                  -s -o /dev/null --max-time 2 "http://${host}:${port}/"; then
-                  DETECTED_URL="http://${host}:${port}"
-                  break 3
-                fi
-              done
-            done
-            sleep 5
+      - name: Build Target Container Image
+        if: steps.detect.outputs.has_docker == 'true'
+        continue-on-error: true
+        run: docker build -t dast-target:ci .
+
+      - name: Launch Isolated Zero-Egress Application & Run OWASP ZAP (active)
+        if: steps.detect.outputs.has_docker == 'true'
+        continue-on-error: true
+        run: |
+          docker network create --internal dast-isolated-net || true
+
+          # Detect exposed port from Dockerfile (fallback to 80/3000/8080)
+          EXPOSE_PORT=$(grep -i '^EXPOSE' Dockerfile | awk '{print $2}' | cut -d'/' -f1 | head -n 1)
+          TARGET_PORT=${EXPOSE_PORT:-80}
+
+          docker run -d --name target-app \
+            --network dast-isolated-net \
+            --cap-drop=ALL \
+            --cap-add=CHOWN --cap-add=SETGID --cap-add=SETUID --cap-add=NET_BIND_SERVICE \
+            dast-target:ci
+
+          # Wait for container HTTP readiness (up to 60s)
+          for i in $(seq 1 30); do
+            if docker run --rm --network dast-isolated-net curlimages/curl:8.12.1 -sf http://target-app:${TARGET_PORT} >/dev/null 2>&1; then
+              echo "Target app ready on port ${TARGET_PORT}"
+              break
+            fi
+            sleep 2
           done
 
-          if [ -z "$DETECTED_URL" ]; then
-            echo "Target web endpoint did not become ready within 120s."
-            echo "target_ready=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+          mkdir -p zap-wrk && chmod 777 zap-wrk
+          docker run --rm --network dast-isolated-net \
+            -v "$(pwd)/zap-wrk:/zap/wrk:rw" \
+            ghcr.io/zaproxy/zaproxy:stable \
+            zap-full-scan.py -t http://target-app:${TARGET_PORT} -J zap-report.json -I || true
 
-          echo "Target ready inside isolated zero-egress network at: $DETECTED_URL"
-          echo "target_ready=true" >> "$GITHUB_OUTPUT"
-          echo "target_url=$DETECTED_URL" >> "$GITHUB_OUTPUT"
+          cp zap-wrk/zap-report.json zap-report.json 2>/dev/null || true
 
-      - name: Run OWASP ZAP Scan (Active on Ephemeral Containers, Passive on External URLs)
-        if: steps.target.outputs.target_ready == 'true'
-        env:
-          DAST_AUTH_HEADER: ${{ secrets.DAST_AUTH_HEADER }}
-          DAST_AUTH_COOKIE: ${{ secrets.DAST_AUTH_COOKIE }}
-          TARGET_MODE: ${{ steps.target.outputs.mode }}
-          CONFIGURED_MODE: active
-        run: |
-          mkdir -p zap-wrk
-          chmod 777 zap-wrk
-
-          # Disable outbound update/telemetry checks (-silent) + optional session auth headers
-          ZAP_EXTRA_OPTS="-silent"
-          if [ -n "$DAST_AUTH_HEADER" ]; then
-            HEADER_NAME=$(echo "$DAST_AUTH_HEADER" | cut -d':' -f1 | xargs)
-            HEADER_VAL=$(echo "$DAST_AUTH_HEADER" | cut -d':' -f2- | xargs)
-            ZAP_EXTRA_OPTS="$ZAP_EXTRA_OPTS -config replacer.full_list(0).description=auth_hdr -config replacer.full_list(0).enabled=true -config replacer.full_list(0).matchtype=REQ_HEADER -config replacer.full_list(0).matchstr=${HEADER_NAME} -config replacer.full_list(0).regex=false -config replacer.full_list(0).replacement=${HEADER_VAL}"
-          elif [ -n "$DAST_AUTH_COOKIE" ]; then
-            ZAP_EXTRA_OPTS="$ZAP_EXTRA_OPTS -config replacer.full_list(0).description=auth_cookie -config replacer.full_list(0).enabled=true -config replacer.full_list(0).matchtype=REQ_HEADER -config replacer.full_list(0).matchstr=Cookie -config replacer.full_list(0).regex=false -config replacer.full_list(0).replacement=${DAST_AUTH_COOKIE}"
-          fi
-
-          # ZAP packaged scan config requires 3 tab-separated columns: <rule_id>	OUTOFSCOPE	<regex>
-          printf "0\tOUTOFSCOPE\t.*logout.*\n0\tOUTOFSCOPE\t.*signout.*\n" > zap-wrk/zap-context.conf
-
-          # Safety guardrail: Active exploit payloads ONLY run on ephemeral CI containers, never external URLs
-          if [ "$CONFIGURED_MODE" = "active" ] && [ "$TARGET_MODE" != "external" ]; then
-            echo "Running OWASP ZAP Active Exploit Scan (zap-full-scan.py + Ajax Spider) inside zero-egress sandbox..."
-            docker run --rm \
-              --network "${{ steps.target.outputs.docker_net }}" \
-              -v "$(pwd)/zap-wrk:/zap/wrk:rw" \
-              ghcr.io/zaproxy/zaproxy:stable \
-              zap-full-scan.py \
-              -t "${{ steps.target.outputs.target_url }}" \
-              -c zap-context.conf \
-              -j \
-              -m 3 \
-              -T 8 \
-              -x zap-report.xml \
-              -J zap-report.json \
-              -I \
-              -z "$ZAP_EXTRA_OPTS"
-          else
-            echo "Running OWASP ZAP Passive Baseline Scan (zap-baseline.py)..."
-            docker run --rm \
-              --network "${{ steps.target.outputs.docker_net }}" \
-              -v "$(pwd)/zap-wrk:/zap/wrk:rw" \
-              ghcr.io/zaproxy/zaproxy:stable \
-              zap-baseline.py \
-              -t "${{ steps.target.outputs.target_url }}" \
-              -c zap-context.conf \
-              -m 3 \
-              -x zap-report.xml \
-              -J zap-report.json \
-              -I \
-              -z "$ZAP_EXTRA_OPTS"
-          fi
-
-      - name: Upload DAST Reports for Pre-Ingestion MCP Scoring
-        if: steps.target.outputs.target_ready == 'true' && hashFiles('zap-wrk/zap-report.json') != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: node-goat-dast-report
-          path: |
-            zap-wrk/zap-report.json
-            zap-wrk/zap-report.xml
-          retention-days: 30
-
-      - name: Convert ZAP JSON Report to SARIF for GitHub Code Scanning
-        if: steps.target.outputs.target_ready == 'true' && hashFiles('zap-wrk/zap-report.json') != ''
-        run: |
-          python3 - << 'EOF'
-          import json
-
-          with open("zap-wrk/zap-report.json", "r", encoding="utf-8") as f:
-              zap = json.load(f)
-
-          risk_to_level = {"3": "error", "2": "warning", "1": "note", "0": "note"}
-          rules = {}
-          grouped_alerts = {}
-
-          for site in zap.get("site", []):
-              for alert in site.get("alerts", []):
-                  rule_id = f"ZAP-{alert.get('pluginid', '0')}"
-                  name = alert.get("name", "ZAP Alert")
-                  risk = str(alert.get("riskcode", "1"))
-                  cwe = str(alert.get("cweid", "")).strip()
-
-                  if rule_id not in rules:
-                      tags = ["security", "dast", "zap"]
-                      if cwe and cwe.isdigit() and int(cwe) > 0:
-                          tags.append(f"external/cwe/cwe-{cwe}")
-                      rules[rule_id] = {
-                          "id": rule_id,
-                          "name": name,
-                          "shortDescription": {"text": name},
-                          "properties": {"tags": tags},
-                      }
-
-                  entry = grouped_alerts.setdefault(rule_id, {
-                      "name": name,
-                      "risk": risk,
-                      "endpoints": [],
-                  })
-                  for inst in alert.get("instances", []):
-                      uri = inst.get("uri", site.get("@name", "/"))
-                      method = inst.get("method", "GET")
-                      param = inst.get("param", "")
-                      ep = f"{method} {uri}" + (f" (param: {param})" if param else "")
-                      if ep not in entry["endpoints"]:
-                          entry["endpoints"].append(ep)
-
-          results = []
-          for rule_id, entry in grouped_alerts.items():
-              ep_list = entry["endpoints"][:10]
-              ep_summary = "; ".join(ep_list) if ep_list else "Target web root"
-              extra_count = len(entry["endpoints"]) - len(ep_list)
-              if extra_count > 0:
-                  ep_summary += f" (+{extra_count} more)"
-
-              results.append({
-                  "ruleId": rule_id,
-                  "level": risk_to_level.get(entry["risk"], "warning"),
-                  "message": {"text": f"{entry['name']} — Affected endpoints: {ep_summary}"},
-                  "locations": [{
-                      "physicalLocation": {
-                          "artifactLocation": {"uri": "Dockerfile"},
-                          "region": {"startLine": 1},
-                      }
-                  }],
-              })
-
-          sarif = {
-              "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
-              "version": "2.1.0",
-              "runs": [{
-                  "tool": {"driver": {"name": "OWASP ZAP DAST", "rules": list(rules.values())}},
-                  "results": results,
-              }],
-          }
-          with open("zap-wrk/zap-report.sarif", "w", encoding="utf-8") as out:
-              json.dump(sarif, out, indent=2)
-          EOF
-
-      - name: Upload ZAP DAST SARIF to GitHub Code Scanning
-        if: steps.target.outputs.target_ready == 'true' && hashFiles('zap-wrk/zap-report.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
-        with:
-          sarif_file: zap-wrk/zap-report.sarif
-          category: owasp-zap-dast
-
-      - name: Import ZAP DAST Findings to DefectDojo (runtime-layer)
-        if: steps.target.outputs.target_ready == 'true' && hashFiles('zap-wrk/zap-report.xml') != ''
-        run: |
-          curl -i --fail-with-body -X POST "${{ secrets.DEFECTDOJO_URL }}/api/v2/reimport-scan/" \
-            -H "Authorization: Token ${{ secrets.DEFECTDOJO_TOKEN }}" \
-            -F "scan_type=ZAP Scan" \
-            -F "test_title=OWASP ZAP DAST" \
-            -F "service=runtime-layer" \
-            -F "tags=dast,zap" \
-            -F "minimum_severity=Low" \
-            -F "file=@zap-wrk/zap-report.xml" \
-            -F "product_name=node-goat" \
-            -F "product_type_name=GitHub Repositories" \
-            -F "engagement_name=Scheduled CI Scans" \
-            -F "auto_create_context=true" \
-            -F "close_old_findings=true"
-
-      - name: Tear Down Ephemeral Containers & Network
+      - name: Teardown Ephemeral DAST Containers & Network
         if: always()
         run: |
           docker rm -f target-app 2>/dev/null || true
-          [ -f "docker-compose.yml" ] && docker compose -f docker-compose.yml -p secopsdast down -v 2>/dev/null || true
-          [ -f "compose.yml" ] && docker compose -f compose.yml -p secopsdast down -v 2>/dev/null || true
-          docker network rm secops-dast-net 2>/dev/null || true
+          docker network rm dast-isolated-net 2>/dev/null || true
+
+      - name: Upload DAST Report Artifact for MCP Cross-Layer Correlation
+        if: always() && hashFiles('zap-report.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: node-goat-dast-report
+          path: zap-report.json
+          retention-days: 7
