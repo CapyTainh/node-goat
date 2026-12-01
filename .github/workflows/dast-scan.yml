@@ -1,8 +1,8 @@
-name: Ephemeral DAST Scan (OWASP ZAP -> runtime-layer)
+name: "Stage 2: Ephemeral Runtime DAST Scan (OWASP ZAP)"
 on:
   workflow_run:
     workflows:
-      - "Scheduled Security Scan (SAST, Trivy, Checkov & Scorecard)"
+      - "Stage 1: Static, SCA, Container & Supply Chain Scan"
     types: [completed]
   workflow_dispatch:
 
@@ -144,7 +144,7 @@ jobs:
           docker rm -f dast-target 2>/dev/null || true
           docker compose down 2>/dev/null || true
 
-      - name: Upload DAST Report Artifact for MCP Cross-Layer Correlation
+      - name: Upload DAST Report Artifact for Stage 3 MCP Correlation
         if: always() && hashFiles('zap-report.json') != ''
         uses: actions/upload-artifact@v4
         with:
