@@ -1,4 +1,4 @@
-name: Scheduled Security Scan (SAST, Trivy, Checkov, Scorecard & DefectDojo)
+name: Scheduled Security Scan (SAST, Trivy, Checkov & Scorecard)
 on:
   pull_request:
   schedule:
@@ -35,7 +35,7 @@ jobs:
           upload: true
           output: sarif-results
 
-      # --- 2. Trivy Filesystem (Native GitHub SARIF + JSON for MCP + CycloneDX SBOM) ---
+      # --- 2. Trivy Filesystem (Inline Dependency Tree in GitHub Security + Audit CycloneDX SBOM) ---
       - name: Trivy Filesystem Scan (SARIF for GitHub)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
@@ -46,14 +46,7 @@ jobs:
           format: 'sarif'
           output: 'trivy-fs.sarif'
 
-      - name: Upload Trivy FS SARIF to GitHub Code Scanning
-        if: always() && hashFiles('trivy-fs.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
-        with:
-          sarif_file: trivy-fs.sarif
-          category: trivy-fs
-
-      - name: Trivy Filesystem Scan (JSON for MCP)
+      - name: Trivy Filesystem Scan (JSON for MCP & Dependency Graph)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: 'fs'
@@ -63,7 +56,166 @@ jobs:
           format: 'json'
           output: 'trivy-results.json'
 
-      - name: Generate CycloneDX SBOM
+      - name: Inject SCA Dependency Trees into GitHub SARIF & Trivy JSON
+        if: always() && hashFiles('trivy-fs.sarif') != '' && hashFiles('trivy-results.json') != ''
+        run: |
+          python3 - << 'EOF'
+          import json, re
+          from collections import deque
+
+          trivy_data = json.load(open("trivy-results.json", encoding="utf-8"))
+          sarif = json.load(open("trivy-fs.sarif", encoding="utf-8"))
+
+          vuln_dep_info = {}
+
+          for res in trivy_data.get("Results") or []:
+              target = res.get("Target") or "lockfile"
+              pkgs = res.get("Packages") or []
+              id_to_label = {}
+              id_to_keys = {}
+              adj = {}
+              direct_ids = []
+
+              for p in pkgs:
+                  pid = p.get("ID") or ""
+                  name = p.get("Name") or ""
+                  ver = p.get("Version") or ""
+                  rel = (p.get("Relationship") or "").lower()
+                  label = f"{name}@{ver}" if ver else name
+                  if pid:
+                      id_to_label[pid] = label
+                      id_to_keys[pid] = [k for k in (pid, label, name) if k]
+                      adj[pid] = list(p.get("DependsOn") or [])
+                      if rel in ("direct", "root"):
+                          direct_ids.append(pid)
+
+              visited = {}
+              q = deque()
+              for did in direct_ids:
+                  visited[did] = [target, id_to_label.get(did, did)]
+                  q.append(did)
+
+              while q:
+                  curr = q.popleft()
+                  curr_chain = visited[curr]
+                  for nxt in adj.get(curr) or []:
+                      if nxt not in visited:
+                          visited[nxt] = curr_chain + [id_to_label.get(nxt, nxt)]
+                          q.append(nxt)
+
+              local_lookup = {}
+              for pid, chain in visited.items():
+                  depth = max(len(chain) - 1, 1)
+                  dep_type = "Direct Dependency" if depth == 1 else f"Transitive Dependency (Depth {depth})"
+                  info = {
+                      "dep_type": dep_type,
+                      "is_direct": depth == 1,
+                      "chain": " -> ".join(chain),
+                      "top_parent": chain[1] if len(chain) > 1 else chain[-1],
+                  }
+                  for k in id_to_keys.get(pid, []):
+                      if k not in local_lookup:
+                          local_lookup[k] = info
+
+              for v in res.get("Vulnerabilities") or []:
+                  cve = v.get("VulnerabilityID") or ""
+                  pkg_id = v.get("PkgID") or ""
+                  pkg = v.get("PkgName") or ""
+                  ver = v.get("InstalledVersion") or ""
+                  pkg_full = f"{pkg}@{ver}" if ver else pkg
+                  rel_raw = ((v.get("PkgIdentifier") or {}).get("Relationship") or "").lower()
+
+                  info = local_lookup.get(pkg_id) or local_lookup.get(pkg_full) or local_lookup.get(pkg)
+                  if not info:
+                      if rel_raw == "indirect":
+                          info = {
+                              "dep_type": "Transitive Dependency",
+                              "is_direct": False,
+                              "chain": f"{target} -> (transitive) -> {pkg_full}",
+                              "top_parent": "",
+                          }
+                      else:
+                          info = {
+                              "dep_type": "Direct Dependency",
+                              "is_direct": True,
+                              "chain": f"{target} -> {pkg_full}",
+                              "top_parent": pkg_full,
+                          }
+
+                  v["MCP_DependencyType"] = info["dep_type"]
+                  v["MCP_DependencyChain"] = info["chain"]
+                  v["MCP_TopParent"] = info["top_parent"]
+                  vuln_dep_info[(cve, pkg)] = info
+                  vuln_dep_info[(cve, "")] = info
+
+          with open("trivy-results.json", "w", encoding="utf-8") as out_json:
+              json.dump(trivy_data, out_json, indent=2)
+
+          for run in sarif.get("runs") or []:
+              rules = {r["id"]: r for r in ((run.get("tool") or {}).get("driver") or {}).get("rules") or [] if "id" in r}
+              enriched_rules = set()
+
+              for result in run.get("results") or []:
+                  rid = result.get("ruleId") or ""
+                  msg_obj = result.setdefault("message", {})
+                  msg_txt = msg_obj.get("text") or ""
+                  m_pkg = re.search(r"Package:\s*([^
+]+)", msg_txt)
+                  pkg_name = m_pkg.group(1).strip() if m_pkg else ""
+
+                  info = vuln_dep_info.get((rid, pkg_name)) or vuln_dep_info.get((rid, ""))
+                  if info and "Dependency Tree:" not in msg_txt:
+                      parent_note = (
+                          f"Upgrade direct dependency {pkg_name}"
+                          if info["is_direct"]
+                          else f"Update parent {info['top_parent']} or override {pkg_name}"
+                      )
+                      msg_obj["text"] = (
+                          f"{msg_txt.rstrip()}
+"
+                          f"Dependency Type: {info['dep_type']}
+"
+                          f"Dependency Tree: {info['chain']}
+"
+                          f"Fix Path: {parent_note}"
+                      )
+
+                      if rid in rules and rid not in enriched_rules:
+                          rule = rules[rid]
+                          help_obj = rule.setdefault("help", {})
+                          md = help_obj.get("markdown") or ""
+                          txt = help_obj.get("text") or ""
+                          tree_md = (
+                              f"
+
+### Dependency Tree & Reachability
+"
+                              f"- **Classification:** `{info['dep_type']}`
+"
+                              f"- **Dependency Chain:** `{info['chain']}`
+"
+                              f"- **Remediation Path:** {parent_note}"
+                          )
+                          if "Dependency Tree & Reachability" not in md:
+                              help_obj["markdown"] = md + tree_md
+                          if "Dependency Tree:" not in txt:
+                              help_obj["text"] = f"{txt}
+Dependency Type: {info['dep_type']}
+Dependency Tree: {info['chain']}"
+                          enriched_rules.add(rid)
+
+          with open("trivy-fs.sarif", "w", encoding="utf-8") as out_sarif:
+              json.dump(sarif, out_sarif, indent=2)
+          EOF
+
+      - name: Upload Trivy FS SARIF to GitHub Code Scanning
+        if: always() && hashFiles('trivy-fs.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-fs.sarif
+          category: trivy-fs
+
+      - name: Generate CycloneDX SBOM (Audit Artifact)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: 'fs'
@@ -78,7 +230,7 @@ jobs:
           path: 'node-goat-sbom.cdx.json'
           retention-days: 30
 
-      # --- 3. Container Image Scan (JSON staged for MCP -> DefectDojo deduplication) ---
+      # --- 3. Container Image Scan (JSON staged for MCP deduplication & GitHub SARIF correlation) ---
       - name: Check for Dockerfile
         id: check_docker
         run: |
@@ -124,14 +276,16 @@ jobs:
           for run in sarif.get("runs") or []:
               for rule in ((run.get("tool") or {}).get("driver") or {}).get("rules") or []:
                   rid = (rule.get("id") or "").upper()
-                  desc = ((rule.get("shortDescription") or {}).get("text") or "").lower()
+                  rname = (rule.get("name") or "").lower()
+                  sdesc = ((rule.get("shortDescription") or {}).get("text") or "").lower()
+                  desc = f"{rname} {sdesc}"
                   props = rule.setdefault("properties", {})
 
-                  if "SECRET" in rid or "PRIVILEGED" in desc or "HOST" in desc:
+                  if "SECRET" in rid or any(k in desc for k in ("private key", "entropy", "secret", "privileged", "host")):
                       props["security-severity"] = "9.1"   # Critical
-                  elif "ROOT" in desc or "USER" in desc or "SUDO" in desc or "ADD" in desc:
+                  elif any(k in desc for k in ("root", "user", "sudo", "add", "write-all")):
                       props["security-severity"] = "7.5"   # High
-                  elif "HEALTHCHECK" in desc or "UPDATE" in desc or "PIN" in desc:
+                  elif any(k in desc for k in ("healthcheck", "update", "pin")):
                       props["security-severity"] = "3.5"   # Low
                   else:
                       props["security-severity"] = "5.3"   # Medium
@@ -147,7 +301,7 @@ jobs:
           sarif_file: checkov-enriched.sarif
           category: checkov
 
-      # --- 5. OpenSSF Scorecard (Staged for MCP DSOMM Governance Scoring Only - Not Uploaded to Code Scanning) ---
+      # --- 5. OpenSSF Scorecard (Staged for MCP DSOMM Governance Scoring Only) ---
       - name: OpenSSF Scorecard Analysis
         if: github.event_name != 'pull_request'
         continue-on-error: true
@@ -157,7 +311,7 @@ jobs:
           results_format: sarif
           publish_results: false
 
-      # --- 6. Stage All Raw Reports for MCP Pre-Ingestion Correlation & DefectDojo Ingestion ---
+      # --- 6. Stage Raw Reports for MCP Cross-Layer Correlation & DSOMM Assessment ---
       - name: Upload Raw Scanner Reports for MCP Cross-Layer Correlation
         if: always()
         uses: actions/upload-artifact@v4
