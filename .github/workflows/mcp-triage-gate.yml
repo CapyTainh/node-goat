@@ -1,19 +1,25 @@
 name: MCP Cross-Layer Correlation & OWASP DSOMM Gate
 on:
+  workflow_run:
+    workflows:
+      - "Ephemeral DAST Scan (OWASP ZAP -> runtime-layer)"
+      - "Scheduled Security Scan (SAST, Trivy, Checkov & Scorecard)"
+    types: [completed]
   workflow_dispatch:
     inputs:
       run_mode:
-        description: "Evaluation mode (report-only inspects state without failing the workflow)"
+        description: "engineer-triage (prioritized backlog) | dsomm-audit (8-domain PDF) | enforce-gate (fail on P0)"
         required: true
-        default: "report-only"
+        default: "dsomm-audit"
         type: choice
         options:
-          - report-only
+          - engineer-triage
+          - dsomm-audit
           - enforce-gate
 
 jobs:
   mcp-triage-and-dsomm:
-    name: Pre-Ingestion Correlation, GitHub SLA Check & DSOMM Assessment
+    name: MCP Correlation, False-Positive Triage & OWASP DSOMM
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -63,14 +69,18 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: staged-artifacts/dast
 
-      - name: Run MCP Correlation, GitHub SLA Check & OWASP DSOMM Scoring
+      - name: Run MCP Correlation, Triage & OWASP DSOMM Engine
         id: mcp_eval
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          EFFECTIVE_GATE="P0"
-          if [ "${{ inputs.run_mode }}" = "report-only" ]; then
-            EFFECTIVE_GATE="NONE"
+          MODE="engineer-triage"
+          EFFECTIVE_GATE="NONE"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            MODE="${{ inputs.run_mode }}"
+            if [ "$MODE" = "enforce-gate" ]; then
+              EFFECTIVE_GATE="P0"
+            fi
           fi
 
           python3 .github/scripts/mcp_triage_server.py \
@@ -79,20 +89,21 @@ jobs:
             --repo-name "node-goat" \
             --repo-slug "${{ github.repository }}" \
             --gh-token "$GH_TOKEN" \
+            --mode "$MODE" \
             --gate-threshold "$EFFECTIVE_GATE"
 
-      - name: Upload Deduplicated Container CVEs & P0 Toxic Paths to GitHub Code Scanning
+      - name: Upload Consolidated Container Image Alert & P0 Toxic Paths to GitHub Code Scanning
         if: always() && hashFiles('mcp-triage-out/mcp-correlated.sarif') != ''
         uses: github/codeql-action/upload-sarif@v3
         with:
           sarif_file: mcp-triage-out/mcp-correlated.sarif
           category: mcp-correlated
 
-      - name: Publish OWASP DSOMM & Prioritized Engineering Backlog to GitHub Summary
+      - name: Publish Prioritized Triage & DSOMM Summary to GitHub Actions
         if: always() && hashFiles('mcp-triage-out/job-summary.md') != ''
         run: cat mcp-triage-out/job-summary.md >> $GITHUB_STEP_SUMMARY
 
-      - name: Upload DSOMM Maturity PDF, Heatmap & Audit Artifacts
+      - name: Upload DSOMM Maturity PDF & Triage Artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
