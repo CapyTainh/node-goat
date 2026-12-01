@@ -131,6 +131,47 @@ def _clean_semgrep_text(text: str) -> str:
     return cleaned.strip()
 
 
+def _md_cell(text: str, max_len: int = 160) -> str:
+    """Strips Markdown headings, code blocks, newlines, and pipes so a table row never breaks."""
+    if not text:
+        return ""
+    cleaned = re.split(r"(?:^|\n)##+\s*(?:Recommendation|Example|References)\b", text, maxsplit=1, flags=re.IGNORECASE)[0]
+    cleaned = re.sub(r"```[\s\S]*?```", " ", cleaned)
+    cleaned = re.sub(r"^#+\s*", "", cleaned.strip())
+    cleaned = cleaned.replace("|", "/").replace("\r", " ").replace("\n", " ")
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) <= max_len:
+        return cleaned
+    cut = cleaned[: max_len - 3].rsplit(" ", 1)[0]
+    return f"{cut}..."
+
+
+def _concise_sast_fix(rule_id: str, cwe: str, raw_help: str, file_path: str, line: int) -> str:
+    """Produces a crisp 1-line engineering fix instead of dumping multi-paragraph SARIF docs."""
+    cwe_fixes = {
+        "78": "Avoid shell execution with untrusted input; use parameterized process args (`execFile` / `escapeshellarg`).",
+        "79": "Context-encode untrusted output and enforce a strict Content-Security-Policy (CSP).",
+        "89": "Replace string-concatenated queries with parameterized prepared statements / ORM bindings.",
+        "94": "Remove dynamic code evaluation (`eval` / `Function` / template injection) on user-controlled input.",
+        "22": "Canonicalize file paths and enforce an allowlisted base directory to block path traversal.",
+        "352": "Enforce anti-CSRF tokens and `SameSite=Strict/Lax` session cookies on state-changing routes.",
+        "502": "Avoid deserializing untrusted payloads; use safe JSON schemas with strict type validation.",
+        "601": "Validate redirect targets against a strict allowlist of relative paths or trusted domains.",
+        "611": "Disable external entity resolution (XXE) in XML parser configuration.",
+        "798": "Remove hardcoded credential/secret and load it via GitHub Secrets or a vault at runtime.",
+        "918": "Validate outbound URLs against an allowlist and block private/metadata IP ranges (SSRF).",
+    }
+    if cwe in cwe_fixes:
+        return f"{cwe_fixes[cwe]} (`{file_path}:{line}`)"
+
+    stripped = _md_cell(raw_help, max_len=240)
+    for sent in stripped.split(". "):
+        s = sent.strip()
+        if any(k in s.lower() for k in ("instead", "use ", "ensure", "pin ", "sanitize", "escape", "avoid", "replace")):
+            return _md_cell(s, max_len=145)
+    return f"Validate/sanitize untrusted input for `{rule_id.split('/')[-1]}` at `{file_path}:{line}`."
+
+
 def _short_sast_name(rule_id: str, cwe: str) -> str:
     clean_id = rule_id.split("/")[-1]
     slug = clean_id.split(".")[-1].replace("-", " ").replace("_", " ").title()
@@ -382,18 +423,8 @@ def parse_staged_artifacts(stage_dir: Path) -> tuple[list[dict[str, Any]], dict[
                         (rule_meta.get("fullDescription") or {}).get("text")
                         or msg_text
                     )
-                    help_text = _clean_semgrep_text((rule_meta.get("help") or {}).get("text") or "")
-                    if not help_text:
-                        sentences = [s.strip() for s in msg_text.split(". ") if s.strip()]
-                        remed_sentences = [
-                            s for s in sentences
-                            if any(k in s.lower() for k in ("instead", "use ", "ensure", "pin ", "sanitize", "escape", "avoid"))
-                        ]
-                        help_text = (
-                            ". ".join(remed_sentences)
-                            if remed_sentences
-                            else f"Sanitize untrusted input and remediate `{rule_id}` at `{file_path}:{line}`."
-                        )
+                    raw_help = _clean_semgrep_text((rule_meta.get("help") or {}).get("text") or msg_text)
+                    clean_fix = _concise_sast_fix(rule_id, cwe, raw_help, file_path, line)
 
                     help_uri = rule_meta.get("helpUri") or ""
                     refs = [help_uri] if help_uri else []
@@ -418,7 +449,7 @@ def parse_staged_artifacts(stage_dir: Path) -> tuple[list[dict[str, Any]], dict[
                         "endpoints": [],
                         "malware": False,
                         "detail_text": full_desc,
-                        "remediation_text": help_text,
+                        "remediation_text": clean_fix,
                         "references": list(dict.fromkeys(refs)),
                     })
 
@@ -479,16 +510,20 @@ def parse_staged_artifacts(stage_dir: Path) -> tuple[list[dict[str, Any]], dict[
                         dep_chain = f"{target} -> {pkg_full}"
                         top_parent = pkg_full
 
-                    refs = list(vuln.get("References") or [])[:6]
+                    refs = list(vuln.get("References") or [])[:4]
                     if vuln.get("PrimaryURL") and vuln["PrimaryURL"] not in refs:
                         refs.insert(0, vuln["PrimaryURL"])
+                    elif cve.startswith("CVE-"):
+                        refs.insert(0, f"https://nvd.nist.gov/vuln/detail/{cve}")
+                    elif cve.startswith("GHSA-"):
+                        refs.insert(0, f"https://github.com/advisories/{cve}")
                     if cwe.isdigit():
                         refs.append(f"https://cwe.mitre.org/data/definitions/{cwe}.html")
 
                     if fixed:
                         if dep_type == "Transitive" and top_parent:
                             fix_advice = (
-                                f"Upgrade parent `{top_parent}` or override `{pkg}` -> `{fixed}` (`{dep_chain}`)."
+                                f"Upgrade parent `{top_parent}` or override `{pkg}` -> `{fixed}`."
                             )
                         else:
                             fix_advice = f"Upgrade `{pkg}` from `{installed}` to `{fixed}`."
@@ -530,21 +565,34 @@ def parse_staged_artifacts(stage_dir: Path) -> tuple[list[dict[str, Any]], dict[
                 continue
             for check in (rep.get("results") or {}).get("failed_checks") or []:
                 cid = check.get("check_id") or "CKV_UNKNOWN"
-                is_secret = "SECRET" in cid.upper()
+                cname = check.get("check_name") or cid
+                desc_lower = f"{cid} {cname}".lower()
+                is_secret = "secret" in desc_lower or "private key" in desc_lower or "entropy" in desc_lower
+                is_crit = is_secret or any(k in desc_lower for k in ("privileged", "host", "curl", "pipe", "sudo"))
+                is_high = is_crit or any(k in desc_lower for k in ("root", "user", "add", "write-all"))
+
+                if is_crit:
+                    ckv_sev = "Critical"
+                elif is_high:
+                    ckv_sev = "High"
+                elif any(k in desc_lower for k in ("healthcheck", "update", "pin")):
+                    ckv_sev = "Low"
+                else:
+                    ckv_sev = "Medium"
+
                 guideline = check.get("guideline") or ""
                 fpath = (check.get("file_path") or "").lstrip("/")
                 line_range = check.get("file_line_range") or [1]
                 fline = max(int(line_range[0] or 1), 1)
-                cname = check.get("check_name") or cid
                 tag_lbl = "[Secret]" if is_secret else "[IaC]"
                 findings.append({
                     "layer": "iac-cicd-layer",
                     "tool": "Checkov",
                     "rule_id": cid,
-                    "short_title": f"{tag_lbl} {_smart_title(cname, 55)}",
+                    "short_title": f"{tag_lbl} {_smart_title(cname, 55)} ({cid})",
                     "title": f"{tag_lbl} {_smart_title(cname, 105)}",
-                    "severity": "High" if is_secret else "Medium",
-                    "cwe": "798" if is_secret else "",
+                    "severity": ckv_sev,
+                    "cwe": "798" if is_secret else ("78" if "curl" in desc_lower else ""),
                     "cve": "",
                     "package": "",
                     "fixed_version": "",
@@ -575,7 +623,7 @@ def parse_staged_artifacts(stage_dir: Path) -> tuple[list[dict[str, Any]], dict[
                     for i in (alert.get("instances") or [])[:15]
                     if isinstance(i, dict)
                 })
-                refs = [u.strip() for u in _clean_html(alert.get("reference") or "").split() if u.startswith("http")][:5]
+                refs = [u.strip() for u in _clean_html(alert.get("reference") or "").split() if u.startswith("http")][:4]
                 if cwe.isdigit() and int(cwe) > 0:
                     refs.append(f"https://cwe.mitre.org/data/definitions/{cwe}.html")
 
@@ -613,7 +661,6 @@ def parse_staged_artifacts(stage_dir: Path) -> tuple[list[dict[str, Any]], dict[
 
 
 def _build_triage_insight(item: dict[str, Any], is_toxic: bool, is_test_file: bool) -> str:
-    """Provides actionable reachability & false-positive triage guidance for engineers."""
     if item.get("malware"):
         return "CONFIRMED MALWARE: Remove package immediately and rotate CI/runtime secrets."
     if is_toxic:
@@ -622,19 +669,23 @@ def _build_triage_insight(item: dict[str, Any], is_toxic: bool, is_test_file: bo
         return "IMAGE-WIDE CONSOLIDATION: Patch base image / upgrade runtime packages in Dockerfile."
     if is_test_file:
         return "LIKELY TEST/FIXTURE FP: Located in test/spec/mock file; verify non-production exposure before dismissing."
-    if item["layer"] == "dependency-layer" and item.get("dependency_type") == "Transitive":
+    if item["layer"] == "dependency-layer":
+        if item.get("dependency_type") == "Direct":
+            return "DIRECT DEPENDENCY: Directly imported in lockfile; upgrade package version directly."
         return "TRANSITIVE REACHABILITY CHECK: Confirm whether vulnerable function is called before overriding."
     if item["layer"] == "code-layer" and item.get("cwe") in WEB_EXPLOITABLE_CWES:
         return "HIGH-CONFIDENCE SINK: Trace user-controlled input to sink; if sanitized, dismiss as False Positive."
-    if item["layer"] == "iac-cicd-layer" and "SECRET" in item.get("rule_id", "").upper():
-        return "SECRET ENTROPY CHECK: Verify if dummy/test key or real credential; rotate if real."
+    if item["layer"] == "iac-cicd-layer":
+        if "SECRET" in item.get("rule_id", "").upper() or item.get("cwe") == "798":
+            return "SECRET ENTROPY CHECK: Verify if dummy/test key or real credential; rotate if real."
+        return "IAC / DOCKER HARDENING: Fix privileged/curl/root config before container build."
     return "HARDENING / HYGIENE: Apply defense-in-depth config or baseline security header."
 
 
 def correlate_and_prioritize(findings: list[dict[str, Any]], gov_summary: dict[str, Any]) -> dict[str, Any]:
     """
     Selective Root-Cause Grouping (including 1-alert-per-image consolidation for Container Scans),
-    Cross-Layer Toxic-Path Correlation & False-Positive/Reachability Triage.
+    Cross-Layer Toxic-Path Correlation & Multi-Layer Priority Scoring (P0 -> P3).
     """
     dast_cwes = {f["cwe"] for f in findings if f["layer"] == "runtime-layer" and f["cwe"]}
     sast_cwes = {f["cwe"] for f in findings if f["layer"] == "code-layer" and f["cwe"]}
@@ -674,6 +725,9 @@ def correlate_and_prioritize(findings: list[dict[str, Any]], gov_summary: dict[s
                 entry["dependency_chains"].append(item["dependency_chain"])
             if item["dependency_type"] == "Direct":
                 entry["dependency_type"] = "Direct"
+                if entry["severity"] in ("Critical", "High") and entry["priority"] == "P2":
+                    entry["priority"] = "P1"
+                    entry["rationale"] = f"{entry['severity']} direct dependency vulnerability in lockfile"
             if loc_str and loc_str not in entry["affected_locations"]:
                 entry["affected_locations"].append(loc_str)
             for ep in item["endpoints"]:
@@ -718,24 +772,24 @@ def correlate_and_prioritize(findings: list[dict[str, Any]], gov_summary: dict[s
         elif is_test_file and item["layer"] in ("code-layer", "iac-cicd-layer"):
             priority = "P3"
             rationale = "Test/fixture/spec file finding (verify non-production scope; candidate False Positive)"
-        elif item["severity"] in ("Critical", "High") and is_ci_file:
-            priority = "P1"
-            rationale = "High/Critical CI/CD pipeline injection or supply-chain control weakness"
-        elif item["severity"] in ("Critical", "High") and item["layer"] == "dependency-layer" and item["dependency_type"] == "Transitive":
-            priority = "P2"
-            rationale = f"{item['severity']} transitive dependency vulnerability (verify reachability via parent package)"
         elif item["severity"] in ("Critical", "High") and (
-            item["layer"] in ("runtime-layer", "container-layer") or item["cwe"] in WEB_EXPLOITABLE_CWES
+            is_ci_file
+            or item["layer"] in ("runtime-layer", "container-layer", "iac-cicd-layer")
+            or (item["layer"] == "dependency-layer" and item["dependency_type"] == "Direct")
+            or item["cwe"] in WEB_EXPLOITABLE_CWES
         ):
             priority = "P1"
-            rationale = (
-                "Consolidated container base-image & runtime package vulnerabilities"
-                if is_container
-                else "Exploitable high/critical weakness in live runtime or web-facing application code"
-            )
+            if is_container:
+                rationale = "Consolidated container base-image & runtime package vulnerabilities"
+            elif item["layer"] == "dependency-layer":
+                rationale = f"{item['severity']} direct dependency vulnerability in lockfile"
+            elif item["layer"] == "iac-cicd-layer":
+                rationale = f"{item['severity']} IaC/Dockerfile/CI secret or privilege weakness"
+            else:
+                rationale = "Exploitable high/critical weakness in live runtime or web-facing application code"
         elif item["severity"] in ("Critical", "High"):
             priority = "P2"
-            rationale = f"{item['severity']}-severity static/iac finding without confirmed live runtime exposure"
+            rationale = f"{item['severity']} transitive/static finding without confirmed direct runtime exposure"
         else:
             priority = "P3"
             rationale = f"{item['severity']}-severity hygiene or hardening backlog item"
@@ -764,7 +818,7 @@ def correlate_and_prioritize(findings: list[dict[str, Any]], gov_summary: dict[s
             unique_cves = len(entry["affected_cves"])
             unique_pkgs = len(entry["affected_packages"])
             raw_hits = entry["occurrences"]
-            top_fixes = ", ".join(entry["container_fix_items"][:6])
+            top_fixes = ", ".join(entry["container_fix_items"][:5])
             entry["rule_id"] = "CONTAINER-IMAGE-HARDENING"
             entry["short_title"] = f"[Container Image] {unique_cves} Unique CVEs across {unique_pkgs} Packages"
             entry["title"] = (
@@ -779,7 +833,7 @@ def correlate_and_prioritize(findings: list[dict[str, Any]], gov_summary: dict[s
                 f"action item to prevent alert spam in GitHub Code Scanning."
             )
             entry["remediation_text"] = (
-                f"Update base image in `Dockerfile` (e.g., newer slim/distroless tag) and upgrade key packages: {top_fixes}."
+                f"Update base image in `Dockerfile` and upgrade key packages: {top_fixes}."
                 if top_fixes
                 else "Rebuild container against an updated slim/distroless base image in `Dockerfile`."
             )
@@ -854,6 +908,49 @@ def correlate_and_prioritize(findings: list[dict[str, Any]], gov_summary: dict[s
         "findings": triaged_list,
         "audit_log": audit_log,
     }
+
+
+def _select_balanced_top_findings(triaged_findings: list[dict[str, Any]], limit: int = 15) -> list[dict[str, Any]]:
+    """
+    Ensures the Top 15 table includes all P0 items first, then surfaces top P1/P2 findings
+    across ALL active layers (Container, SAST, SCA, IaC/Secrets, DAST) so one noisy layer
+    cannot crowd out critical findings from Trivy SCA or Checkov.
+    """
+    if len(triaged_findings) <= limit:
+        return triaged_findings
+
+    selected: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+
+    for f in triaged_findings:
+        if f["priority"] == "P0" and len(selected) < limit:
+            selected.append(f)
+            seen_ids.add(id(f))
+
+    by_layer: dict[str, list[dict[str, Any]]] = {}
+    for f in triaged_findings:
+        if id(f) not in seen_ids and f["priority"] in ("P1", "P2"):
+            by_layer.setdefault(f["layer"], []).append(f)
+
+    layer_order = ["container-layer", "code-layer", "dependency-layer", "iac-cicd-layer", "runtime-layer"]
+    for idx in range(3):
+        for lyr in layer_order:
+            items = by_layer.get(lyr) or []
+            if idx < len(items) and len(selected) < limit:
+                cand = items[idx]
+                if id(cand) not in seen_ids:
+                    selected.append(cand)
+                    seen_ids.add(id(cand))
+
+    for f in triaged_findings:
+        if len(selected) >= limit:
+            break
+        if id(f) not in seen_ids:
+            selected.append(f)
+            seen_ids.add(id(f))
+
+    sev_rank = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3, "Informational": 4}
+    return sorted(selected, key=lambda x: (x["priority"], sev_rank.get(x["severity"], 5), -x["occurrences"]))
 
 
 def export_mcp_correlated_sarif(triaged_findings: list[dict[str, Any]], out_path: Path) -> None:
@@ -1205,7 +1302,7 @@ def generate_job_summary_markdown(
         f"| **Execution Mode** | `{mode}` |",
         f"| **Overall OWASP DSOMM Maturity** | **{dsomm['Overall_Pct']}% ({dsomm['Overall_Level']})** |",
         f"| **Raw vs. Consolidated Issues** | `{triage['raw_count']}` -> `{triage['triaged_count']}` (**{triage['noise_reduction_pct']}% noise reduction**, `{triage['audit_log']['eliminated_duplicates']}` duplicates/image CVEs collapsed) |",
-        f"| **Cross-Layer Correlation (`SAST` & `DAST`)** | **{triage['confirmed_toxic_paths']} Toxic Path(s)** - {corr['explanation']} |",
+        f"| **Cross-Layer Correlation (`SAST` & `DAST`)** | **{triage['confirmed_toxic_paths']} Toxic Path(s)** - {_md_cell(corr['explanation'], 220)} |",
         f"| **Priority Queue** | `P0`: **{pb['P0']}** | `P1`: **{pb['P1']}** | `P2`: **{pb['P2']}** | `P3`: **{pb['P3']}** (`{fp_candidates}` test/fixture FP candidates) |",
         f"| **SLA & Finding Age Telemetry** | {sla_str} |",
         "",
@@ -1215,7 +1312,7 @@ def generate_job_summary_markdown(
     ]
     for info in lcomp.values():
         lines.append(
-            f"| {info['display_name']} | {info['raw']} | {info['triaged']} | -{info['collapsed']} | {info['reduction_pct']}% | {info['rule']} |"
+            f"| {info['display_name']} | {info['raw']} | {info['triaged']} | -{info['collapsed']} | {info['reduction_pct']}% | {_md_cell(info['rule'], 120)} |"
         )
 
     if mode == "dsomm-audit":
@@ -1228,25 +1325,73 @@ def generate_job_summary_markdown(
         for d in dsomm.get("Domain_Details") or []:
             c = d["counts"]
             lines.append(
-                f"| {d['label']} | **{d['status_label']}** | {d['score_pct']}% | `{c['P0']}/{c['P1']}/{c['P2']}/{c['P3']}` | {d['improvement_action']} |"
+                f"| {d['label']} | **{d['status_label']}** | {d['score_pct']}% | `{c['P0']}/{c['P1']}/{c['P2']}/{c['P3']}` | {_md_cell(d['improvement_action'], 160)} |"
             )
+
+    top_items = _select_balanced_top_findings(triage["findings"], limit=15)
 
     lines.extend([
         "",
-        "### Top 15 Prioritized Engineering Remediation Actions (with Reachability & FP Guidance)",
-        "| Priority / Sev | Vulnerability | Location / Dependency Path | Reachability & FP Check | Concrete Engineering Fix |",
-        "| :---: | :--- | :--- | :--- | :--- |",
+        "### Top 15 Prioritized Engineering Remediation Actions (Balanced Across All Layers)",
+        "| Priority / Sev | Layer / Tool | Vulnerability | Location / Dependency Path | Reachability & FP Check | Concrete Engineering Fix |",
+        "| :---: | :---: | :--- | :--- | :--- | :--- |",
     ])
-    for f in triage["findings"][:15]:
+    for f in top_items:
         loc_info = (
-            f"`{f['dependency_type']}`: `{f['dependency_chains'][0]}`"
+            f"`{f['dependency_type']}`: `{_md_cell(f['dependency_chains'][0], 95)}`"
             if f.get("dependency_chains")
-            else f"`{f['file_path']}:{f['line']}`"
+            else f"`{_md_cell(f['file_path'], 70)}:{f['line']}`"
         )
-        short_issue = f.get("short_title") or f["title"]
+        short_issue = _md_cell(f.get("short_title") or f["title"], 90)
+        insight_cell = _md_cell(f.get("triage_insight", ""), 120)
+        fix_cell = _md_cell(f["remediation_text"], 145)
         lines.append(
-            f"| **{f['priority']}** ({f['severity']}) | {short_issue} | {loc_info} | {f.get('triage_insight', '')} | {f['remediation_text']} |"
+            f"| **{f['priority']}** ({f['severity']}) | {f['tool']} | {short_issue} | {loc_info} | {insight_cell} | {fix_cell} |"
         )
+
+    # Compact CWE / CVE & Reference Lookup Table
+    ref_rows: dict[str, dict[str, str]] = {}
+    for f in top_items:
+        identifiers: list[tuple[str, str]] = []
+        if f.get("cve"):
+            identifiers.append((f["cve"], "CVE / Advisory"))
+        elif f["layer"] == "container-layer":
+            for c in (f.get("affected_cves") or [])[:8]:
+                identifiers.append((c, "Container Image CVE"))
+        if f.get("cwe"):
+            identifiers.append((f"CWE-{f['cwe']}", "Weakness Class"))
+        if not identifiers and f.get("rule_id"):
+            identifiers.append((f["rule_id"], f"{f['tool']} Policy"))
+
+        ref_url = next((r for r in (f.get("references") or []) if str(r).startswith("http")), "")
+        for ident, kind in identifiers:
+            if ident in ref_rows:
+                continue
+            url = ref_url
+            if ident.startswith("CWE-"):
+                cwe_num = ident.split("-", 1)[1]
+                url = f"https://cwe.mitre.org/data/definitions/{cwe_num}.html"
+            elif ident.startswith("CVE-"):
+                url = f"https://nvd.nist.gov/vuln/detail/{ident}"
+            elif ident.startswith("GHSA-"):
+                url = f"https://github.com/advisories/{ident}"
+            ref_rows[ident] = {
+                "kind": kind,
+                "summary": _md_cell(f.get("short_title") or f["title"], 90),
+                "link": f"[Reference]({url})" if url else "See GitHub Security Alert",
+            }
+
+    if ref_rows:
+        lines.extend([
+            "",
+            "### CWE, CVE & Policy Reference Directory",
+            "| Identifier | Type | Associated Finding | Advisory / Standard Reference |",
+            "| :--- | :---: | :--- | :--- |",
+        ])
+        for ident, info in list(ref_rows.items())[:25]:
+            lines.append(
+                f"| `{ident}` | {info['kind']} | {info['summary']} | {info['link']} |"
+            )
 
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -1390,14 +1535,14 @@ def generate_executive_pdf(repo_name: str, triage: dict[str, Any], maturity: dic
     pdf.add_page()
     pdf.set_font("Helvetica", "B", 12)
     pdf.set_text_color(20, 45, 85)
-    pdf.cell(0, 7.5, "6. Prioritized Engineering Remediation Playbook (Top 16 Root Issues)", ln=True)
+    pdf.cell(0, 7.5, "6. Prioritized Engineering Remediation Playbook (Balanced Top 16 Issues)", ln=True)
     pdf.set_font("Helvetica", "", 7.6)
     pdf.set_text_color(20, 20, 20)
     with pdf.table(col_widths=(24, 52, 48, 66), text_align=("CENTER", "LEFT", "LEFT", "LEFT"), line_height=4.6) as table:
         hdr = table.row()
         for h in ("Priority / Sev", "Vulnerability & Scanner", "Location / Dependency Path", "Concrete Engineering Fix"):
             hdr.cell(h)
-        for f in triage["findings"][:16]:
+        for f in _select_balanced_top_findings(triage["findings"], limit=16):
             loc_info = (
                 f"{f['dependency_type']}: {f['dependency_chains'][0]}"
                 if f.get("dependency_chains")
@@ -1409,7 +1554,7 @@ def generate_executive_pdf(repo_name: str, triage: dict[str, Any], maturity: dic
             r.cell(f"{f['priority']} | {f['severity']}")
             r.cell(_pdf_safe(f"{short_issue}\n({scanner_tag})"))
             r.cell(_pdf_safe(loc_info[:95]))
-            r.cell(_pdf_safe(f["remediation_text"][:125]))
+            r.cell(_pdf_safe(_md_cell(f["remediation_text"], 125)))
 
     gov = triage["audit_log"].get("governance_posture_excluded_from_code_tickets") or {}
     failed_gov = [c for c in (gov.get("checks") or []) if not c.get("passed")]
