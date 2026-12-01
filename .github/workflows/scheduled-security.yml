@@ -171,12 +171,9 @@ jobs:
                           else f"Update parent {info['top_parent']} or override {pkg_name}"
                       )
                       msg_obj["text"] = (
-                          f"{msg_txt.rstrip()}
-"
-                          f"Dependency Type: {info['dep_type']}
-"
-                          f"Dependency Tree: {info['chain']}
-"
+                          f"{msg_txt.rstrip()}\n"
+                          f"Dependency Type: {info['dep_type']}\n"
+                          f"Dependency Tree: {info['chain']}\n"
                           f"Fix Path: {parent_note}"
                       )
 
@@ -186,22 +183,15 @@ jobs:
                           md = help_obj.get("markdown") or ""
                           txt = help_obj.get("text") or ""
                           tree_md = (
-                              f"
-
-### Dependency Tree & Reachability
-"
-                              f"- **Classification:** `{info['dep_type']}`
-"
-                              f"- **Dependency Chain:** `{info['chain']}`
-"
+                              f"\n\n### Dependency Tree & Reachability\n"
+                              f"- **Classification:** `{info['dep_type']}`\n"
+                              f"- **Dependency Chain:** `{info['chain']}`\n"
                               f"- **Remediation Path:** {parent_note}"
                           )
                           if "Dependency Tree & Reachability" not in md:
                               help_obj["markdown"] = md + tree_md
                           if "Dependency Tree:" not in txt:
-                              help_obj["text"] = f"{txt}
-Dependency Type: {info['dep_type']}
-Dependency Tree: {info['chain']}"
+                              help_obj["text"] = f"{txt}\nDependency Type: {info['dep_type']}\nDependency Tree: {info['chain']}"
                           enriched_rules.add(rid)
 
           with open("trivy-fs.sarif", "w", encoding="utf-8") as out_sarif:
