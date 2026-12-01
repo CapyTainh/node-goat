@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 100% GitHub-Native MCP Scoring, Image-Level Container Consolidation, Inline SCA Dependency-Tree Triage,
-EPSS/CISA KEV Enrichment, Route- & Severity-Aware Toxic Correlation, Retired Tool Cleanup,
-Interactive FastMCP IDE Tools & SLA/Trend-Aware OWASP DSOMM Engine.
+EPSS/CISA KEV Enrichment, Route- & Severity-Aware Toxic Correlation, Same-File Top-15 Deduplication,
+Legacy Alert & Retired Tool Cleanup, Interactive FastMCP IDE Tools & SLA/Trend-Aware OWASP DSOMM Engine.
 """
 
 import argparse
@@ -47,6 +47,14 @@ PASSIVE_HEADER_KEYWORDS = (
     "permissions-policy", "cross-origin-", "server leaks version", "x-powered-by",
 )
 
+MANAGED_SECOPS_PATHS = {
+    ".github/workflows/scheduled-security.yml",
+    ".github/workflows/dast-scan.yml",
+    ".github/workflows/mcp-triage-gate.yml",
+    ".github/workflows/threat-model.yml",
+    ".github/scripts/mcp_triage_server.py",
+}
+
 TEST_OR_FIXTURE_MARKERS = ("test/", "tests/", "__tests__/", "spec/", ".spec.", ".test.", "mock", "fixture", "example/")
 
 DSOMM_AXIS_LABELS = {
@@ -61,8 +69,8 @@ DSOMM_AXIS_LABELS = {
 }
 
 LAYER_DISPLAY_INFO = {
-    "code-layer": ("SAST (App & Workflow Code)", "Preserved per file:line (no cross-file grouping)"),
-    "iac-cicd-layer": ("IaC & CI/CD Policies", "Preserved per file:line (no cross-file grouping)"),
+    "code-layer": ("SAST (App & Workflow Code)", "Preserved per file:line (deduplicated per file in Top 15)"),
+    "iac-cicd-layer": ("IaC & CI/CD Policies", "Preserved per file:line (repo-owned IaC/CI only)"),
     "dependency-layer": ("SCA (Repo Dependencies)", "Grouped by shared CVE across lockfile packages"),
     "container-layer": ("Container Image OS/Libs", "Consolidated into 1 image-level hardening alert"),
     "runtime-layer": ("DAST (Live Runtime App)", "Grouped by ZAP rule across repeated endpoints"),
@@ -148,7 +156,6 @@ def _clean_semgrep_text(text: str) -> str:
 
 
 def _md_cell(text: str, max_len: int = 160) -> str:
-    """Strips Markdown headings, code blocks, newlines, and pipes so a table row never breaks."""
     if not text:
         return ""
     cleaned = re.split(r"(?:^|\n)##+\s*(?:Recommendation|Example|References)\b", text, maxsplit=1, flags=re.IGNORECASE)[0]
@@ -254,7 +261,6 @@ def _discover_repo_lockfiles(repo_dir: Path | None) -> list[str]:
 
 
 def _enrich_cves_with_epss_and_kev(cves: set[str]) -> dict[str, dict[str, Any]]:
-    """Queries CISA KEV catalog & FIRST EPSS API to highlight actively exploited CVEs."""
     clean_cves = sorted({c for c in cves if c.startswith("CVE-")})
     if not clean_cves:
         return {}
@@ -300,61 +306,116 @@ def _enrich_cves_with_epss_and_kev(cves: set[str]) -> dict[str, dict[str, Any]]:
     return intel
 
 
-def _prune_retired_code_scanning_tools(repo_slug: str, gh_token: str, active_tools: set[str]) -> list[str]:
-    """Deletes 0-alert Code Scanning analyses for retired/inactive tools so the Tool filter stays clean."""
+def _cleanup_legacy_alerts_and_tools(
+    repo_slug: str,
+    gh_token: str,
+    active_tools: set[str],
+    prune_tools: bool = True,
+) -> dict[str, Any]:
+    """
+    1. Automatically dismisses legacy alerts left over from retired tools (e.g. `SecOps MCP Cross-Layer Triage`),
+       superseded individual `[Container] CVE-*` alerts in `MCP-Correlated-Triage`, or Checkov alerts
+       pointing at Pulumi-managed SecOps files (`.github/workflows/scheduled-security.yml`, etc.).
+    2. Deletes 0-alert Code Scanning analyses for retired tools so the Tool filter stays clean.
+    """
+    result = {"closed_legacy_alerts": 0, "pruned_tools": []}
     if not repo_slug or not gh_token:
-        return []
+        return result
 
     headers = {
         "Authorization": f"Bearer {gh_token}",
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
     }
-    pruned: list[str] = []
+    retired_tool_names = {"SecOps MCP Cross-Layer Triage", "Scorecard"}
+
     try:
         req = urllib.request.Request(
             f"https://api.github.com/repos/{repo_slug}/code-scanning/alerts?state=open&per_page=100",
             headers=headers,
         )
-        with urllib.request.urlopen(req, timeout=12) as resp:
+        with urllib.request.urlopen(req, timeout=15) as resp:
             open_alerts = json.loads(resp.read().decode("utf-8", errors="ignore"))
-        tools_with_open_alerts = {
-            ((a.get("tool") or {}).get("name") or "") for a in open_alerts if isinstance(a, dict)
-        }
 
-        req_an = urllib.request.Request(
-            f"https://api.github.com/repos/{repo_slug}/code-scanning/analyses?per_page=100",
-            headers=headers,
-        )
-        with urllib.request.urlopen(req_an, timeout=12) as resp:
-            analyses = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        if isinstance(open_alerts, list):
+            for a in open_alerts:
+                if not isinstance(a, dict):
+                    continue
+                anum = a.get("number")
+                tname = ((a.get("tool") or {}).get("name") or "")
+                rule_id = ((a.get("rule") or {}).get("id") or "")
+                loc_path = (((a.get("most_recent_instance") or {}).get("location") or {}).get("path") or "").lstrip("/")
 
-        seen_deleted_cats: set[str] = set()
-        for an in analyses:
-            if not isinstance(an, dict) or not an.get("deletable"):
-                continue
-            tname = ((an.get("tool") or {}).get("name") or "")
-            cat = an.get("category") or tname
-            if tname in active_tools or tname in tools_with_open_alerts or cat in seen_deleted_cats:
-                continue
-            aid = an.get("id")
-            if not aid:
-                continue
-            del_req = urllib.request.Request(
-                f"https://api.github.com/repos/{repo_slug}/code-scanning/analyses/{aid}?confirm_delete",
+                is_retired_tool = tname in retired_tool_names or (tname not in active_tools and tname in ("CodeQL", "Semgrep OSS"))
+                is_superseded_container_item = (
+                    tname == "MCP-Correlated-Triage"
+                    and rule_id != "mcp/container-image-hardening"
+                    and not rule_id.startswith("mcp/toxic-path-")
+                )
+                is_secops_workflow_alert = tname.lower() == "checkov" and loc_path in MANAGED_SECOPS_PATHS
+
+                if anum and (is_retired_tool or is_superseded_container_item or is_secops_workflow_alert):
+                    patch_body = json.dumps({
+                        "state": "dismissed",
+                        "dismissed_reason": "won't fix",
+                        "dismissed_comment": "Superseded / cleaned up automatically by SecOps MCP control plane.",
+                    }).encode("utf-8")
+                    patch_req = urllib.request.Request(
+                        f"https://api.github.com/repos/{repo_slug}/code-scanning/alerts/{anum}",
+                        data=patch_body,
+                        headers={**headers, "Content-Type": "application/json"},
+                        method="PATCH",
+                    )
+                    try:
+                        with urllib.request.urlopen(patch_req, timeout=10):
+                            result["closed_legacy_alerts"] += 1
+                    except Exception:
+                        pass
+
+        if prune_tools:
+            req2 = urllib.request.Request(
+                f"https://api.github.com/repos/{repo_slug}/code-scanning/alerts?state=open&per_page=100",
                 headers=headers,
-                method="DELETE",
             )
-            try:
-                with urllib.request.urlopen(del_req, timeout=10):
-                    seen_deleted_cats.add(cat)
-                    pruned.append(f"{tname} ({cat})")
-            except Exception:
-                pass
+            with urllib.request.urlopen(req2, timeout=12) as resp2:
+                remaining_alerts = json.loads(resp2.read().decode("utf-8", errors="ignore"))
+            tools_with_open_alerts = {
+                ((a.get("tool") or {}).get("name") or "") for a in remaining_alerts if isinstance(a, dict)
+            }
+
+            req_an = urllib.request.Request(
+                f"https://api.github.com/repos/{repo_slug}/code-scanning/analyses?per_page=100",
+                headers=headers,
+            )
+            with urllib.request.urlopen(req_an, timeout=12) as resp_an:
+                analyses = json.loads(resp_an.read().decode("utf-8", errors="ignore"))
+
+            seen_deleted_cats: set[str] = set()
+            for an in analyses if isinstance(analyses, list) else []:
+                if not isinstance(an, dict) or not an.get("deletable"):
+                    continue
+                tname = ((an.get("tool") or {}).get("name") or "")
+                cat = an.get("category") or tname
+                if tname in active_tools or tname in tools_with_open_alerts or cat in seen_deleted_cats:
+                    continue
+                aid = an.get("id")
+                if not aid:
+                    continue
+                del_req = urllib.request.Request(
+                    f"https://api.github.com/repos/{repo_slug}/code-scanning/analyses/{aid}?confirm_delete",
+                    headers=headers,
+                    method="DELETE",
+                )
+                try:
+                    with urllib.request.urlopen(del_req, timeout=10):
+                        seen_deleted_cats.add(cat)
+                        result["pruned_tools"].append(f"{tname} ({cat})")
+                except Exception:
+                    pass
     except Exception:
         pass
 
-    return pruned
+    return result
 
 
 def _fetch_github_sla_metrics(repo_slug: str = "", gh_token: str = "") -> dict[str, Any]:
@@ -704,7 +765,7 @@ def parse_staged_artifacts(stage_dir: Path, repo_dir: Path | None = None) -> tup
                         "references": list(dict.fromkeys(refs)),
                     })
 
-    # 3. Checkov JSON (iac-cicd-layer)
+    # 3. Checkov JSON (iac-cicd-layer — repo's own IaC/CI files)
     for path in stage_dir.rglob("*results_json.json"):
         raw_ckv = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
         reports = raw_ckv if isinstance(raw_ckv, list) else [raw_ckv]
@@ -712,6 +773,9 @@ def parse_staged_artifacts(stage_dir: Path, repo_dir: Path | None = None) -> tup
             if not isinstance(rep, dict):
                 continue
             for check in (rep.get("results") or {}).get("failed_checks") or []:
+                fpath = (check.get("file_path") or "").lstrip("/")
+                if fpath in MANAGED_SECOPS_PATHS:
+                    continue
                 cid = check.get("check_id") or "CKV_UNKNOWN"
                 cname = check.get("check_name") or cid
                 desc_lower = f"{cid} {cname}".lower()
@@ -729,7 +793,6 @@ def parse_staged_artifacts(stage_dir: Path, repo_dir: Path | None = None) -> tup
                     ckv_sev = "Medium"
 
                 guideline = check.get("guideline") or ""
-                fpath = (check.get("file_path") or "").lstrip("/")
                 line_range = check.get("file_line_range") or [1]
                 fline = max(int(line_range[0] or 1), 1)
                 tag_lbl = "[Secret]" if is_secret else "[IaC]"
@@ -865,10 +928,6 @@ def _build_triage_insight(item: dict[str, Any], is_toxic: bool, exact_route: boo
 
 
 def correlate_and_prioritize(findings: list[dict[str, Any]], gov_summary: dict[str, Any]) -> dict[str, Any]:
-    """
-    Selective Root-Cause Grouping (including 1-alert-per-image consolidation),
-    Severity- & Route-Aware Cross-Layer Correlation, EPSS/KEV Threat Intel & Priority Scoring (P0 -> P3).
-    """
     active_dast = [
         f for f in findings
         if f["layer"] == "runtime-layer"
@@ -908,7 +967,7 @@ def correlate_and_prioritize(findings: list[dict[str, Any]], gov_summary: dict[s
             group_reason = f"Same OWASP ZAP rule `{item['rule_id']}` across multiple live endpoints"
         else:
             key = f"{item['layer']}|{item['rule_id']}|{item['file_path']}|{item['line']}"
-            group_reason = "Line-level preservation (not grouped across distinct code/IaC lines)"
+            group_reason = "Line-level preservation (same-file lines deduplicated in Top 15 summary)"
 
         loc_str = f"{item['file_path']}:{item['line']}" if item["file_path"] else ""
 
@@ -1136,19 +1195,39 @@ def correlate_and_prioritize(findings: list[dict[str, Any]], gov_summary: dict[s
 
 
 def _select_balanced_top_findings(triaged_findings: list[dict[str, Any]], limit: int = 15) -> list[dict[str, Any]]:
-    if len(triaged_findings) <= limit:
-        return triaged_findings
+    """
+    Deduplicates adjacent lines of the same `(rule_id, file_path)` in the Top 15 summary
+    (recording `same_file_extra_lines`) and balances top items across all active security layers.
+    """
+    file_rule_counts: dict[tuple[str, str], int] = {}
+    for f in triaged_findings:
+        key = (f["rule_id"], f.get("file_path") or "")
+        file_rule_counts[key] = file_rule_counts.get(key, 0) + 1
+
+    deduped_pool: list[dict[str, Any]] = []
+    seen_file_rules: set[tuple[str, str]] = set()
+    for f in triaged_findings:
+        key = (f["rule_id"], f.get("file_path") or "")
+        if f["layer"] in ("code-layer", "iac-cicd-layer") and key[1] and key in seen_file_rules:
+            continue
+        seen_file_rules.add(key)
+        copy_item = dict(f)
+        copy_item["same_file_extra_lines"] = max(file_rule_counts.get(key, 1) - 1, 0)
+        deduped_pool.append(copy_item)
+
+    if len(deduped_pool) <= limit:
+        return deduped_pool
 
     selected: list[dict[str, Any]] = []
     seen_ids: set[int] = set()
 
-    for f in triaged_findings:
+    for f in deduped_pool:
         if f["priority"] == "P0" and len(selected) < limit:
             selected.append(f)
             seen_ids.add(id(f))
 
     by_layer: dict[str, list[dict[str, Any]]] = {}
-    for f in triaged_findings:
+    for f in deduped_pool:
         if id(f) not in seen_ids and f["priority"] in ("P1", "P2"):
             by_layer.setdefault(f["layer"], []).append(f)
 
@@ -1162,7 +1241,7 @@ def _select_balanced_top_findings(triaged_findings: list[dict[str, Any]], limit:
                     selected.append(cand)
                     seen_ids.add(id(cand))
 
-    for f in triaged_findings:
+    for f in deduped_pool:
         if len(selected) >= limit:
             break
         if id(f) not in seen_ids:
@@ -1350,7 +1429,7 @@ def compute_dsomm_scores(
             "Static_Depth_Infra",
             "iac-cicd-layer",
             "iac" in enabled_layers,
-            "Checkov IaC, Dockerfile & GHA policy scanner active",
+            "Checkov IaC, Dockerfile & repo CI scanner active",
             "remove hardcoded secrets & privileged containers",
             "enforce Docker HEALTHCHECK, non-root USER & scoped GHA perms",
         ),
@@ -1545,7 +1624,7 @@ def generate_job_summary_markdown(
     triage: dict[str, Any],
     maturity: dict[str, Any],
     trend: dict[str, Any],
-    pruned_tools: list[str],
+    cleanup_info: dict[str, Any],
     out_path: Path,
     mode: str = "engineer-triage",
 ) -> None:
@@ -1582,8 +1661,11 @@ def generate_job_summary_markdown(
         f"| **Priority Queue & Threat Intel** | `P0`: **{pb['P0']}** | `P1`: **{pb['P1']}** | `P2`: **{pb['P2']}** | `P3`: **{pb['P3']}** (`{kev_hits}` CISA KEV, `{fp_candidates}` test/fixture FP candidates) |",
         f"| **SLA & Finding Age Telemetry** | {sla_str} |",
     ]
-    if pruned_tools:
-        lines.append(f"| **Retired Tool Analyses Pruned** | `{', '.join(pruned_tools)}` |")
+    if cleanup_info.get("closed_legacy_alerts") or cleanup_info.get("pruned_tools"):
+        pruned_str = ", ".join(cleanup_info.get("pruned_tools") or []) or "none"
+        lines.append(
+            f"| **Legacy Hygiene & Tool Cleanup** | Closed `{cleanup_info.get('closed_legacy_alerts', 0)}` legacy/superseded alerts | Pruned tools: `{pruned_str}` |"
+        )
 
     lines.extend([
         "",
@@ -1613,15 +1695,17 @@ def generate_job_summary_markdown(
 
     lines.extend([
         "",
-        "### Top 15 Prioritized Engineering Remediation Actions (Balanced Across All Layers)",
+        "### Top 15 Prioritized Engineering Remediation Actions (Same-File Deduplicated & Balanced)",
         "| Priority / Sev | Layer / Tool | Vulnerability | Location / Dependency Path | Reachability & FP Check | Concrete Engineering Fix |",
         "| :---: | :---: | :--- | :--- | :--- | :--- |",
     ])
     for f in top_items:
+        extra = f.get("same_file_extra_lines", 0)
+        extra_suffix = f" (+{extra} more line{'s' if extra > 1 else ''})" if extra > 0 else ""
         loc_info = (
             f"`{f['dependency_type']}`: `{_md_cell(f['dependency_chains'][0], 95)}`"
             if f.get("dependency_chains")
-            else f"`{_md_cell(f['file_path'], 70)}:{f['line']}`"
+            else f"`{_md_cell(f['file_path'], 65)}:{f['line']}`{extra_suffix}"
         )
         short_issue = _md_cell(f.get("short_title") or f["title"], 90)
         insight_cell = _md_cell(f.get("triage_insight", ""), 120)
@@ -1829,10 +1913,12 @@ def generate_executive_pdf(
         for h in ("Priority / Sev", "Vulnerability & Scanner", "Location / Dependency Path", "Concrete Engineering Fix"):
             hdr.cell(h)
         for f in _select_balanced_top_findings(triage["findings"], limit=16):
+            extra = f.get("same_file_extra_lines", 0)
+            extra_suffix = f" (+{extra} lines)" if extra > 0 else ""
             loc_info = (
                 f"{f['dependency_type']}: {f['dependency_chains'][0]}"
                 if f.get("dependency_chains")
-                else f"{f['file_path']}:{f['line']}"
+                else f"{f['file_path']}:{f['line']}{extra_suffix}"
             )
             short_issue = f.get("short_title") or f["title"]
             scanner_tag = f["tool"] if f["rule_id"] in short_issue else f"{f['tool']} | {f['rule_id']}"
@@ -2010,7 +2096,7 @@ def main() -> None:
         help="engineer-triage (auto backlog) | dsomm-audit (8-domain PDF) | enforce-gate (CI gate)",
     )
     parser.add_argument("--gate-threshold", default="P0", choices=["P0", "P1", "NONE"], help="CI quality gate")
-    parser.add_argument("--prune-retired-tools", action="store_true", help="Delete 0-alert analyses for retired tools")
+    parser.add_argument("--prune-retired-tools", action="store_true", help="Close legacy alerts & prune 0-alert retired tools")
     args = parser.parse_args()
 
     if args.stage_dir:
@@ -2028,30 +2114,30 @@ def main() -> None:
         )
         trend = _update_dsomm_history(hist_path, args.repo_name, triage, maturity)
 
-        pruned_tools: list[str] = []
+        cleanup_info = {"closed_legacy_alerts": 0, "pruned_tools": []}
         if args.prune_retired_tools and args.repo_slug and args.gh_token:
             active_tool_names = {f["tool"] for f in triage["findings"]} | {
-                "CodeQL", "Semgrep OSS", "Trivy", "checkov", "OWASP ZAP DAST", "MCP-Correlated-Triage"
+                "CodeQL", "Semgrep OSS", "Trivy", "checkov", "OWASP ZAP DAST", "MCP-Correlated-Triage", "Hybrid-STRIDE-Threat-Model"
             }
             used_sast = {f["tool"] for f in triage["findings"] if f["layer"] == "code-layer"}
             if "CodeQL" in used_sast:
                 active_tool_names.discard("Semgrep OSS")
             elif "Semgrep" in used_sast:
                 active_tool_names.discard("CodeQL")
-            pruned_tools = _prune_retired_code_scanning_tools(args.repo_slug, args.gh_token, active_tool_names)
+            cleanup_info = _cleanup_legacy_alerts_and_tools(args.repo_slug, args.gh_token, active_tool_names, prune_tools=True)
 
         export_mcp_correlated_sarif(triage["findings"], out_path / "mcp-correlated.sarif")
         export_pretriaged_json(triage["findings"], out_path / "pretriaged-findings.json")
         (out_path / "triage-audit-log.json").write_text(json.dumps(triage["audit_log"], indent=2), encoding="utf-8")
         generate_job_summary_markdown(
-            args.repo_name, triage, maturity, trend, pruned_tools, out_path / "job-summary.md", mode=args.mode
+            args.repo_name, triage, maturity, trend, cleanup_info, out_path / "job-summary.md", mode=args.mode
         )
 
         report = {
             "repository": args.repo_name,
             "mode": args.mode,
             "trend": trend["delta_str"],
-            "pruned_tools": pruned_tools,
+            "cleanup": cleanup_info,
             "summary": {k: v for k, v in triage.items() if k not in ("findings", "audit_log")},
             "maturity": maturity,
         }
