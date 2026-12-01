@@ -3,7 +3,6 @@ on:
   workflow_run:
     workflows:
       - "Ephemeral DAST Scan (OWASP ZAP -> runtime-layer)"
-      - "Scheduled Security Scan (SAST, Trivy, Checkov & Scorecard)"
     types: [completed]
   workflow_dispatch:
     inputs:
