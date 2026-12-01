@@ -1,40 +1,54 @@
-name: Threat Model Sync & Risk Analysis (Hybrid STRIDE)
+name: "On-Demand: Hybrid STRIDE Threat Modeling"
 on:
-  workflow_run:
-    workflows: ["Normalize & Enrich DefectDojo Findings (EPSS, KEV & Links)"]
-    types:
-      - completed
-  push:
-    paths:
-      - 'threat-model.*'
-      - 'threat-model/**'
   workflow_dispatch:
 
 jobs:
   threat-model-sync:
-    name: Hybrid STRIDE Threat Model & NIS2 Risk Sync (node-goat)
-    if: github.event.workflow_run.conclusion == 'success' || github.event_name != 'workflow_run'
+    name: Hybrid STRIDE Threat Model & Architectural Risk Analysis (node-goat)
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read
+      security-events: write
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Evaluate Threat Model & Roll Up Architectural Risks
+      - name: Download Latest Staged Scan & MCP Triage Artifacts (Current Repo State)
         env:
-          DD_URL: ${{ secrets.DEFECTDOJO_URL }}
-          DD_TOKEN: ${{ secrets.DEFECTDOJO_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p tm-inputs/static tm-inputs/dast tm-inputs/mcp
+          STATIC_ID=$(gh run list --workflow="scheduled-security.yml" --status=completed --limit 1 --json databaseId --jq '.[0].databaseId // ""')
+          DAST_ID=$(gh run list --workflow="dast-scan.yml" --status=completed --limit 1 --json databaseId --jq '.[0].databaseId // ""')
+          MCP_ID=$(gh run list --workflow="mcp-triage-gate.yml" --status=completed --limit 1 --json databaseId --jq '.[0].databaseId // ""')
+
+          if [ -n "$STATIC_ID" ]; then
+            gh run download "$STATIC_ID" -n "node-goat-static-scan-reports" -D tm-inputs/static 2>/dev/null || true
+          fi
+          if [ -n "$DAST_ID" ]; then
+            gh run download "$DAST_ID" -n "node-goat-dast-report" -D tm-inputs/dast 2>/dev/null || true
+          fi
+          if [ -n "$MCP_ID" ]; then
+            gh run download "$MCP_ID" -n "node-goat-mcp-triage-report" -D tm-inputs/mcp 2>/dev/null || true
+          fi
+
+      - name: Evaluate Threat Model Against Current Repo State & Live Findings
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_SLUG: ${{ github.repository }}
           REPO_NAME: node-goat
         run: |
           python3 - << 'EOF'
           import json
           import os
+          import re
           import urllib.request
+          from pathlib import Path
 
-          dd_url = os.environ["DD_URL"].rstrip("/")
-          dd_token = os.environ["DD_TOKEN"]
-          repo_name = os.environ["REPO_NAME"]
+          gh_token = os.environ.get("GH_TOKEN", "")
+          repo_slug = os.environ.get("REPO_SLUG", "")
+          repo_name = os.environ.get("REPO_NAME", "repo")
 
           # 1. Detect any developer-created threat model files
           supported_exts = (".json", ".drawio", ".md", ".png", ".jpg", ".jpeg", ".svg", ".pdf")
@@ -53,24 +67,64 @@ jobs:
           developer_tm_files.sort()
           has_human_tm = len(developer_tm_files) > 0
 
-          # 2. Fetch active findings from DefectDojo
-          findings = []
-          next_url = f"{dd_url}/api/v2/findings/?product_name={repo_name}&active=true&limit=250"
-          while next_url:
-              req = urllib.request.Request(
-                  next_url,
-                  headers={"Authorization": f"Token {dd_token}"}
-              )
+          # 2. Load current findings from MCP pretriaged JSON + GitHub Code Scanning API
+          signals = []
+          pretriaged_path = Path("tm-inputs/mcp/pretriaged-findings.json")
+          if pretriaged_path.is_file():
               try:
-                  with urllib.request.urlopen(req, timeout=25) as resp:
-                      payload = json.loads(resp.read().decode())
-                      findings.extend(payload.get("results", []))
-                      next_url = payload.get("next")
-              except Exception as exc:
-                  print(f"Warning: Could not fetch DefectDojo findings: {exc}")
-                  break
+                  pdata = json.loads(pretriaged_path.read_text(encoding="utf-8", errors="ignore"))
+                  for f in pdata.get("findings") or []:
+                      signals.append({
+                          "layer": f.get("layer") or "code-layer",
+                          "severity": f.get("severity") or "Medium",
+                          "title": f.get("short_title") or f.get("title") or "Finding",
+                          "cwe": str(f.get("cwe") or ""),
+                          "file_path": (f.get("affected_locations") or [""])[0].split(":")[0],
+                          "occurrences": int(f.get("occurrences") or 1),
+                      })
+              except Exception:
+                  pass
 
-          # 3. Architectural Risk Themes with Threat Scenario, Attack Path & Root-Cause Grouping
+          if not signals and repo_slug and gh_token:
+              try:
+                  req = urllib.request.Request(
+                      f"https://api.github.com/repos/{repo_slug}/code-scanning/alerts?state=open&per_page=100",
+                      headers={
+                          "Authorization": f"Bearer {gh_token}",
+                          "Accept": "application/vnd.github+json",
+                          "X-GitHub-Api-Version": "2022-11-28",
+                      },
+                  )
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      alerts = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                  for a in alerts if isinstance(alerts, list) else []:
+                      rule = a.get("rule") or {}
+                      tool_n = ((a.get("tool") or {}).get("name") or "").lower()
+                      loc = ((a.get("most_recent_instance") or {}).get("location") or {})
+                      tags = rule.get("tags") or []
+                      cwe = next((re.search(r"(\d+)", t).group(1) for t in tags if "cwe" in str(t).lower() and re.search(r"(\d+)", t)), "")
+                      layer = "code-layer"
+                      if "trivy" in tool_n:
+                          layer = "dependency-layer"
+                      elif "checkov" in tool_n:
+                          layer = "iac-cicd-layer"
+                      elif "zap" in tool_n:
+                          layer = "runtime-layer"
+                      elif "mcp" in tool_n:
+                          layer = "container-layer"
+                      sev_raw = (rule.get("security_severity_level") or "medium").capitalize()
+                      signals.append({
+                          "layer": layer,
+                          "severity": sev_raw if sev_raw in ("Critical", "High", "Medium", "Low") else "Medium",
+                          "title": rule.get("description") or rule.get("id") or "Alert",
+                          "cwe": cwe,
+                          "file_path": loc.get("path") or "",
+                          "occurrences": 1,
+                      })
+              except Exception as exc:
+                  print(f"Warning: GitHub Code Scanning API query failed: {exc}")
+
+          # 3. Architectural STRIDE Risk Catalog
           risk_catalog = {
               "transit-session": {
                   "triggered": False,
@@ -78,30 +132,16 @@ jobs:
                   "signal_count": 0,
                   "layer_counts": {},
                   "root_causes": {},
-                  "finding_links": [],
-                  "primary_cwe": None,
-                  "primary_file": None,
+                  "primary_cwe": "352",
+                  "primary_file": "",
                   "target_id": "flow-client-app",
                   "target_name": "External Requests (Data Flow)",
                   "stride": "Information Disclosure",
                   "title": "Unencrypted or Forged Client Session Transit",
-                  "threat_scenario": (
-                      "Threat Actor: External Network Attacker / Man-in-the-Middle.\n"
-                      "Trust Boundary Crossed: Public Internet -> Application Entrypoint.\n"
-                      "Scenario: Session cookies or HTTP requests traverse the public boundary without enforced TLS "
-                      "transport flags or anti-CSRF validation, allowing session hijacking or forged state-changing actions."
-                  ),
-                  "attack_path": (
-                      "1. Attacker intercepts unencrypted HTTP traffic or lures an authenticated user to a malicious page.\n"
-                      "2. Because session cookies lack Secure/HttpOnly flags or endpoints lack CSRF tokens, the attacker "
-                      "replays or forges authenticated requests.\n"
-                      "3. Inspect underlying code-layer findings via the References links to harden cookie/middleware settings."
-                  ),
-                  "mitigation": (
-                      "Enforce HTTPS/TLS 1.2+ with HSTS headers, set Secure/HttpOnly/SameSite=Strict on all "
-                      "session cookies, and enforce anti-CSRF tokens on state-changing routes."
-                  ),
-                  "doc_keywords": ("tls", "https", "ssl", "cookie", "csrf", "session", "transit", "encryption")
+                  "threat_scenario": "External attacker intercepts HTTP traffic or forges state-changing requests across Public Internet -> Application Entrypoint.",
+                  "attack_path": "1. Attacker intercepts unencrypted traffic or lures user to crafted page. 2. Missing Secure/SameSite flags or CSRF tokens allow session hijack/forgery.",
+                  "mitigation": "Enforce HTTPS/HSTS, Secure/HttpOnly/SameSite=Strict cookies, and anti-CSRF tokens.",
+                  "doc_keywords": ("tls", "https", "ssl", "cookie", "csrf", "session", "transit", "encryption"),
               },
               "app-input-logic": {
                   "triggered": False,
@@ -109,30 +149,16 @@ jobs:
                   "signal_count": 0,
                   "layer_counts": {},
                   "root_causes": {},
-                  "finding_links": [],
-                  "primary_cwe": None,
-                  "primary_file": None,
+                  "primary_cwe": "94",
+                  "primary_file": "",
                   "target_id": "app-process",
                   "target_name": f"{repo_name} Application Service",
                   "stride": "Tampering",
                   "title": "Untrusted Input & Execution Boundary Exposure",
-                  "threat_scenario": (
-                      "Threat Actor: Unauthenticated or Authenticated External User.\n"
-                      "Trust Boundary Crossed: External Client -> Application Request Handlers.\n"
-                      "Scenario: User-controlled HTTP input reaches dangerous sinks (dynamic code execution, outbound URL "
-                      "fetchers, HTML templates, or backtracking regexes) without strict schema validation."
-                  ),
-                  "attack_path": (
-                      "1. Attacker sends crafted payloads in HTTP query parameters, JSON bodies, or form fields.\n"
-                      "2. Application handlers pass the untrusted input directly into execution, SSRF, or regex sinks.\n"
-                      "3. Depending on the sink, this enables arbitrary code execution, internal network probing (SSRF), "
-                      "stored/reflected XSS, or CPU exhaustion (ReDoS)."
-                  ),
-                  "mitigation": (
-                      "Enforce strict schema validation at API boundaries, context-aware output encoding, "
-                      "outbound domain allowlists for SSRF protection, and safe linear-time regular expressions."
-                  ),
-                  "doc_keywords": ("input", "validation", "xss", "ssrf", "injection", "execution", "sanitiz", "tampering")
+                  "threat_scenario": "Untrusted user input reaches dynamic code execution, SSRF, XSS, or path traversal sinks in request handlers.",
+                  "attack_path": "1. Attacker submits crafted query/body parameters. 2. Handler passes unsanitized input to eval/exec/outbound HTTP sinks.",
+                  "mitigation": "Enforce strict schema validation, context-aware output encoding, and outbound URL allowlists.",
+                  "doc_keywords": ("input", "validation", "xss", "ssrf", "injection", "execution", "sanitiz", "tampering"),
               },
               "data-persistence": {
                   "triggered": False,
@@ -140,29 +166,16 @@ jobs:
                   "signal_count": 0,
                   "layer_counts": {},
                   "root_causes": {},
-                  "finding_links": [],
-                  "primary_cwe": None,
-                  "primary_file": None,
+                  "primary_cwe": "89",
+                  "primary_file": "",
                   "target_id": "data-store",
                   "target_name": "Application Data Store",
                   "stride": "Elevation of Privilege",
                   "title": "Unparameterized Data Store Query Manipulation",
-                  "threat_scenario": (
-                      "Threat Actor: External Application User.\n"
-                      "Trust Boundary Crossed: Application Service -> Persistent Database / NoSQL Store.\n"
-                      "Scenario: Database or document queries incorporate raw user-supplied values directly into query "
-                      "objects or SQL strings, allowing an attacker to alter query logic and bypass authorization."
-                  ),
-                  "attack_path": (
-                      "1. Attacker submits operator-injected JSON objects (NoSQL) or SQL metacharacters via API inputs.\n"
-                      "2. The data-access layer executes the manipulated query with the application's database privileges.\n"
-                      "3. Attacker extracts sensitive records, modifies data, or escalates to administrative privileges."
-                  ),
-                  "mitigation": (
-                      "Replace dynamic query construction with parameterized queries/prepared statements, "
-                      "enforce strict primitive type casting before querying, and restrict DB credentials to least privilege."
-                  ),
-                  "doc_keywords": ("sql", "nosql", "database", "query", "parameterized", "store", "db", "persistence")
+                  "threat_scenario": "Raw user inputs are concatenated into SQL/NoSQL queries across Application Service -> Data Store trust boundary.",
+                  "attack_path": "1. Attacker injects SQL metacharacters or NoSQL operators. 2. Query executes with application DB privileges to exfiltrate or modify records.",
+                  "mitigation": "Use parameterized prepared statements, strict primitive type casting, and least-privilege DB roles.",
+                  "doc_keywords": ("sql", "nosql", "database", "query", "parameterized", "store", "db", "persistence"),
               },
               "secrets-supply-deps": {
                   "triggered": False,
@@ -170,30 +183,16 @@ jobs:
                   "signal_count": 0,
                   "layer_counts": {},
                   "root_causes": {},
-                  "finding_links": [],
-                  "primary_cwe": None,
-                  "primary_file": None,
+                  "primary_cwe": "798",
+                  "primary_file": "",
                   "target_id": "dep-store",
                   "target_name": "Dependencies & Secrets Store",
                   "stride": "Spoofing",
                   "title": "Exposed Credentials & Vulnerable Third-Party Components",
-                  "threat_scenario": (
-                      "Threat Actor: External Attacker / Repository Consumer.\n"
-                      "Trust Boundary Crossed: Identity & Third-Party Supply Chain -> Application Core.\n"
-                      "Scenario: Hardcoded private keys/credentials in the repository or known high-severity CVEs in "
-                      "third-party packages allow attackers to impersonate services or exploit vulnerable library functions."
-                  ),
-                  "attack_path": (
-                      "1. Attacker extracts hardcoded keys/certificates from source/artifacts or targets known CVEs in "
-                      "exposed dependency parsers (e.g., body-parser, minimist, bson).\n"
-                      "2. Exposed cryptographic keys enable TLS/token spoofing, while vulnerable packages allow prototype "
-                      "pollution or remote code execution inside the app process."
-                  ),
-                  "mitigation": (
-                      "Revoke and rotate exposed keys immediately, move secrets to an external vault/environment store, "
-                      "and upgrade vulnerable third-party dependencies tracked in the CycloneDX SBOM."
-                  ),
-                  "doc_keywords": ("secret", "key", "token", "vault", "credential", "dependency", "package", "spoofing", "auth")
+                  "threat_scenario": "Hardcoded keys/secrets or high-severity CVEs in third-party packages compromise service identity or process integrity.",
+                  "attack_path": "1. Attacker extracts hardcoded secrets or exploits vulnerable dependency parsers. 2. Enables token spoofing or RCE inside app process.",
+                  "mitigation": "Rotate exposed secrets into GitHub Secrets/Vault and upgrade vulnerable direct/transitive packages.",
+                  "doc_keywords": ("secret", "key", "token", "vault", "credential", "dependency", "package", "spoofing", "auth"),
               },
               "container-infra": {
                   "triggered": False,
@@ -201,29 +200,16 @@ jobs:
                   "signal_count": 0,
                   "layer_counts": {},
                   "root_causes": {},
-                  "finding_links": [],
-                  "primary_cwe": None,
-                  "primary_file": None,
+                  "primary_cwe": "250",
+                  "primary_file": "Dockerfile",
                   "target_id": "infra-runtime",
                   "target_name": "Container & IaC Runtime",
                   "stride": "Elevation of Privilege",
                   "title": "Privileged Runtime & Unpatched Base Image Surface",
-                  "threat_scenario": (
-                      "Threat Actor: Attacker with Initial App Foothold.\n"
-                      "Trust Boundary Crossed: Application Process -> Container OS & Host Infrastructure.\n"
-                      "Scenario: Outdated OS base packages (OpenSSL, zlib, curl, Apache) or privileged container runtime "
-                      "settings expand the blast radius if an application-layer flaw is exploited."
-                  ),
-                  "attack_path": (
-                      "1. Attacker compromises an application endpoint or exploits an exposed network daemon.\n"
-                      "2. Vulnerable OS libraries or root container permissions allow privilege escalation, local file "
-                      "tampering, or service crashes inside the container."
-                  ),
-                  "mitigation": (
-                      "Rebuild on minimal/distroless base images, enforce a non-root container user (USER nonroot), "
-                      "mount the root filesystem read-only, and schedule automated image rebuilds."
-                  ),
-                  "doc_keywords": ("container", "docker", "root", "image", "runtime", "kubernetes", "iac", "base image")
+                  "threat_scenario": "Outdated container base packages or root/privileged container configs expand blast radius on compromise.",
+                  "attack_path": "1. Attacker gains app foothold. 2. Root container user or vulnerable OS libraries allow container/host privilege escalation.",
+                  "mitigation": "Use minimal/distroless base images, non-root USER, HEALTHCHECK, and read-only root filesystem.",
+                  "doc_keywords": ("container", "docker", "root", "image", "runtime", "kubernetes", "iac", "base image"),
               },
               "cicd-governance": {
                   "triggered": False,
@@ -231,274 +217,126 @@ jobs:
                   "signal_count": 0,
                   "layer_counts": {},
                   "root_causes": {},
-                  "finding_links": [],
-                  "primary_cwe": None,
-                  "primary_file": None,
+                  "primary_cwe": "829",
+                  "primary_file": ".github/workflows",
                   "target_id": "cicd-pipeline",
                   "target_name": "CI/CD & Supply Chain",
                   "stride": "Repudiation",
                   "title": "Unprotected Release Branches & Mutable Build Steps",
-                  "threat_scenario": (
-                      "Threat Actor: Compromised Maintainer Account / Malicious Upstream Dependency.\n"
-                      "Trust Boundary Crossed: Source Control & CI/CD Pipeline -> Production Artifacts.\n"
-                      "Scenario: Missing branch protection on the default branch, overly permissive workflow tokens, or "
-                      "unpinned GitHub Actions allow unauthorized code merges or build pipeline tampering."
-                  ),
-                  "attack_path": (
-                      "1. Direct pushes to the default branch bypass peer code review and security checks.\n"
-                      "2. Workflows without explicit read-only top-level permissions or SHA-pinned actions can leak CI "
-                      "secrets or execute modified third-party action tags."
-                  ),
-                  "mitigation": (
-                      "Enable branch protection with required PR reviews on the default branch, pin all GitHub Actions "
-                      "to full commit SHAs, and set top-level workflow permissions to 'contents: read'."
-                  ),
-                  "doc_keywords": ("ci/cd", "pipeline", "branch", "workflow", "pin", "github actions", "supply chain", "repudiation")
+                  "threat_scenario": "Unpinned third-party actions, overly broad workflow permissions, or unprotected branches risk build tampering.",
+                  "attack_path": "1. Unreviewed commits or compromised mutable action tags execute in CI. 2. Build secrets or release artifacts are modified.",
+                  "mitigation": "Pin Actions to 40-char SHAs, enforce branch protection reviews, and set least-privilege permissions.",
+                  "doc_keywords": ("ci/cd", "pipeline", "branch", "workflow", "pin", "github actions", "supply chain", "repudiation"),
               },
           }
 
-          sev_rank = {"Critical": 4, "High": 3, "Medium": 2, "Low": 1, "Info": 0}
+          sev_rank = {"Critical": 4, "High": 3, "Medium": 2, "Low": 1, "Informational": 0}
 
-          def mark_theme(theme_key, finding_obj):
+          def mark_theme(theme_key, sig):
               item = risk_catalog[theme_key]
-              sev = finding_obj.get("severity", "Medium")
-              svc = finding_obj.get("service") or "code-layer"
-              fid = finding_obj.get("id")
-              ftitle = (finding_obj.get("title") or "Finding").split(":")[0].strip()
-              cwe = finding_obj.get("cwe")
-              fpath = finding_obj.get("file_path") or finding_obj.get("component_name") or ""
+              sev = sig.get("severity", "Medium")
+              svc = sig.get("layer") or "code-layer"
+              ftitle = (sig.get("title") or "Finding").split(":")[0].strip()
+              cwe = sig.get("cwe") or ""
+              fpath = sig.get("file_path") or ""
+              cnt = int(sig.get("occurrences") or 1)
 
               item["triggered"] = True
-              item["signal_count"] += 1
-              item["layer_counts"][svc] = item["layer_counts"].get(svc, 0) + 1
+              item["signal_count"] += cnt
+              item["layer_counts"][svc] = item["layer_counts"].get(svc, 0) + cnt
 
               if sev_rank.get(sev, 0) >= sev_rank.get(item["highest_sev"], 0):
                   item["highest_sev"] = sev
-                  if cwe:
+                  if cwe.isdigit():
                       item["primary_cwe"] = cwe
-                  if fpath and "no file" not in fpath.lower():
+                  if fpath:
                       item["primary_file"] = fpath
 
-              # Group identical rule titles so DefectDojo shows distinct root causes + counts
               rc_key = f"[{sev} | {svc}] {ftitle}"
-              rc_entry = item["root_causes"].setdefault(rc_key, {"count": 0, "locations": set(), "sample_id": fid})
-              rc_entry["count"] += 1
-              if fpath and "no file" not in fpath.lower() and len(rc_entry["locations"]) < 3:
-                  rc_entry["locations"].add(fpath)
+              item["root_causes"][rc_key] = item["root_causes"].get(rc_key, 0) + cnt
 
-              if fid and len(item["finding_links"]) < 10:
-                  item["finding_links"].append((sev_rank.get(sev, 0), f"http://localhost:8080/finding/{fid} ({ftitle})"))
-
-          for f in findings:
-              svc = f.get("service") or "code-layer"
-              if svc in ("threat-model-layer", "runtime-layer", "pentest-layer"):
+          for s in signals:
+              svc = s.get("layer") or "code-layer"
+              if s.get("severity") == "Informational":
                   continue
-              sev = f.get("severity", "Medium")
-              if sev == "Info":
-                  continue
-
-              cwe = f.get("cwe")
-              title = (f.get("title") or "").lower()
-              file_path = (f.get("file_path") or "").lower()
+              cwe = str(s.get("cwe") or "")
+              title_l = (s.get("title") or "").lower()
+              fp_l = (s.get("file_path") or "").lower()
 
               if svc == "governance-posture":
-                  mark_theme("cicd-governance", f)
+                  mark_theme("cicd-governance", s)
               elif svc == "iac-cicd-layer":
-                  if any(k in file_path for k in ("dockerfile", "docker-compose", ".tf", "k8s", "helm")):
-                      mark_theme("container-infra", f)
+                  if any(k in fp_l for k in ("dockerfile", "docker-compose", ".tf", "k8s", "helm")):
+                      mark_theme("container-infra", s)
                   else:
-                      mark_theme("cicd-governance", f)
+                      mark_theme("cicd-governance", s)
               elif svc == "container-layer":
-                  mark_theme("container-infra", f)
+                  mark_theme("container-infra", s)
               elif svc == "dependency-layer":
-                  mark_theme("secrets-supply-deps", f)
+                  mark_theme("secrets-supply-deps", s)
               else:
-                  if cwe in (319, 352, 614, 1275, 295) or any(k in title for k in ("cookie", "csrf", "tls", "ssl", "cors")):
-                      mark_theme("transit-session", f)
-                  elif cwe in (89, 943, 564) or any(k in title for k in ("sql", "nosql", "query", "database")):
-                      mark_theme("data-persistence", f)
-                  elif cwe in (287, 798, 306, 522, 259, 321) or any(k in title for k in ("secret", "token", "auth", "jwt", "password")):
-                      mark_theme("secrets-supply-deps", f)
+                  if cwe in ("319", "352", "614", "1275", "295") or any(k in title_l for k in ("cookie", "csrf", "tls", "ssl", "cors")):
+                      mark_theme("transit-session", s)
+                  elif cwe in ("89", "943", "564") or any(k in title_l for k in ("sql", "nosql", "query", "database")):
+                      mark_theme("data-persistence", s)
+                  elif cwe in ("287", "798", "306", "522", "259", "321") or any(k in title_l for k in ("secret", "token", "auth", "jwt", "password")):
+                      mark_theme("secrets-supply-deps", s)
                   else:
-                      mark_theme("app-input-logic", f)
+                      mark_theme("app-input-logic", s)
 
-          def format_dd_card(item, prefix_label):
-              layers_str = ", ".join(f"{k}: {v}" for k, v in sorted(item["layer_counts"].items()))
-              root_cause_lines = []
-              for rc_label, info in sorted(item["root_causes"].items(), key=lambda x: -x[1]["count"])[:8]:
-                  locs = f" -> Examples: {', '.join(sorted(info['locations']))}" if info["locations"] else ""
-                  count_tag = f" ({info['count']} occurrences)" if info["count"] > 1 else ""
-                  root_cause_lines.append(f"- {rc_label}{count_tag}{locs}")
+          active_cards = []
+          summary_lines = [
+              f"## Hybrid STRIDE Threat Model & Architectural Risk Report (`{repo_name}`)",
+              "",
+          ]
 
-              refs_text = "\n".join(r[1] for r in sorted(item["finding_links"], key=lambda x: -x[0]))
-              primary_loc_note = f" (Primary: {item['primary_file']})" if item["primary_file"] else ""
-
-              description = (
-                  f"{item['threat_scenario']}\n\n"
-                  f"**Correlated Layers ({item['signal_count']} total signals):** {layers_str}\n\n"
-                  f"**Distinct Root Causes Identified:**\n" + "\n".join(root_cause_lines)
-              )
-
-              card = {
-                  "title": f"[{prefix_label} | STRIDE: {item['stride']}] {item['title']}{primary_loc_note}",
-                  "description": description,
-                  "steps_to_reproduce": item["attack_path"],
-                  "references": refs_text,
-                  "severity": item["highest_sev"],
-                  "mitigation": item["mitigation"],
-                  "impact": f"Architectural {item['stride']} exposure on {item['target_name']} ({item['signal_count']} underlying signals).",
-                  "component_name": item["target_name"],
-                  "unique_id_from_tool": f"{prefix_label.lower().replace(' ', '-')}-{item['target_id']}-{item['stride'].lower().replace(' ', '-')}",
-                  "vuln_id_from_tool": f"STRIDE-{item['stride']}",
-                  "tags": ["threat-model", prefix_label.lower().replace(" ", "-"), "stride", item["stride"].lower().replace(" ", "-"), "nis2"]
-              }
-              if item["primary_cwe"]:
-                  card["cwe"] = item["primary_cwe"]
-              if item["primary_file"]:
-                  card["file_path"] = item["primary_file"]
-              return card
-
-          dd_findings = []
-
-          # =====================================================================
-          # MODE B: Human-Authored Threat Model Detected (Multi-Tool Support)
-          # =====================================================================
           if has_human_tm:
-              print(f"Human-authored threat model detected: {developer_tm_files}")
               extracted_text = []
               tool_labels = set()
-
               for fpath in developer_tm_files:
                   ext = os.path.splitext(fpath)[1].lower()
-                  if ext == ".json":
-                      tool_labels.add("OWASP Threat Dragon")
-                  elif ext == ".drawio":
-                      tool_labels.add("Draw.io")
-                  elif ext == ".md":
-                      tool_labels.add("Markdown / Mermaid")
-                  else:
-                      tool_labels.add(f"Visual Diagram ({ext.lstrip('.').upper()})")
-
+                  tool_labels.add({".json": "OWASP Threat Dragon", ".drawio": "Draw.io", ".md": "Markdown / Mermaid"}.get(ext, f"Visual Diagram ({ext})"))
                   if ext in (".json", ".drawio", ".md", ".svg"):
                       try:
-                          with open(fpath, "r", encoding="utf-8", errors="ignore") as fh:
-                              extracted_text.append(fh.read().lower())
+                          extracted_text.append(Path(fpath).read_text(encoding="utf-8", errors="ignore").lower())
                       except Exception:
                           pass
-
               corpus = "\n".join(extracted_text)
-              tools_str = ", ".join(sorted(tool_labels))
-              files_str = ", ".join(developer_tm_files)
-
-              dd_findings.append({
-                  "title": f"Human-Authored Threat Model Active ({tools_str})",
-                  "description": (
-                      f"Repository maintains an engineer-authored threat model ({files_str}). "
-                      "Starter diagram generation was skipped to preserve architectural ownership."
-                  ),
-                  "severity": "Info",
-                  "mitigation": "Keep threat model updated when adding new services, external integrations, or trust boundaries.",
-                  "impact": "Satisfies continuous architectural risk analysis governance (NIS2).",
-                  "component_name": "Architecture & Design",
-                  "file_path": developer_tm_files[0],
-                  "unique_id_from_tool": f"{repo_name}-human-tm-verified",
-                  "vuln_id_from_tool": "NIS2-RISK-ANALYSIS",
-                  "tags": ["threat-model", "human-authored", "nis2-compliant"]
-              })
-
-              if corpus.strip():
-                  for key, item in risk_catalog.items():
-                      if not item["triggered"]:
-                          continue
-                      if not any(kw in corpus for kw in item["doc_keywords"]):
-                          dd_findings.append(format_dd_card(item, "Threat Model Gap"))
-
-          # =====================================================================
-          # MODE A: No Human Threat Model Yet -> Generate Clean Starter Blueprint
-          # =====================================================================
+              summary_lines.extend([
+                  f"**Mode B (Human Co-Pilot Active):** Detected engineer-authored threat model (`{', '.join(developer_tm_files)}` via `{', '.join(sorted(tool_labels))}`). Starter diagram generation skipped to preserve architectural ownership.",
+                  "",
+              ])
+              for key, item in risk_catalog.items():
+                  if item["triggered"] and (not corpus.strip() or not any(kw in corpus for kw in item["doc_keywords"])):
+                      active_cards.append(("Threat Model Gap", item))
           else:
-              print("No human threat model found. Generating lightweight starter STRIDE blueprint...")
-
-              has_db = risk_catalog["data-persistence"]["triggered"] or any(
-                  f.lower().endswith(".sql") for _, _, files in os.walk(".") for f in files
-              )
+              summary_lines.extend([
+                  "**Mode A (Starter Blueprint Generated):** No human threat model found in repo; generated `<repo>-starter-threat-model.json` (OWASP Threat Dragon v2) mapped to current repository architecture and live findings.",
+                  "",
+              ])
+              has_db = risk_catalog["data-persistence"]["triggered"] or any(f.lower().endswith(".sql") for _, _, files in os.walk(".") for f in files)
               has_infra = risk_catalog["container-infra"]["triggered"] or os.path.exists("Dockerfile")
               has_cicd = risk_catalog["cicd-governance"]["triggered"] or os.path.isdir(".github/workflows")
 
-              def make_actor(cid, label, desc, x, y):
-                  return {
-                      "id": cid, "shape": "actor",
-                      "position": {"x": x, "y": y}, "size": {"width": 150, "height": 80},
-                      "attrs": {"text": {"text": label}},
-                      "data": {"type": "tm.Actor", "name": label, "description": desc, "outOfScope": False, "hasOpenThreats": False, "threats": []}
-                  }
-
-              def make_process(cid, label, desc, x, y):
-                  return {
-                      "id": cid, "shape": "process",
-                      "position": {"x": x, "y": y}, "size": {"width": 170, "height": 90},
-                      "attrs": {"text": {"text": label}},
-                      "data": {"type": "tm.Process", "name": label, "description": desc, "outOfScope": False, "hasOpenThreats": False, "threats": []}
-                  }
-
-              def make_store(cid, label, desc, x, y):
-                  return {
-                      "id": cid, "shape": "store",
-                      "position": {"x": x, "y": y}, "size": {"width": 180, "height": 80},
-                      "attrs": {"text": {"text": label}},
-                      "data": {"type": "tm.Store", "name": label, "description": desc, "outOfScope": False, "hasOpenThreats": False, "threats": []}
-                  }
-
-              def make_flow(fid, label, src_id, dst_id, is_public=False, is_encrypted=True):
-                  return {
-                      "id": fid, "shape": "flow",
-                      "source": {"cell": src_id}, "target": {"cell": dst_id},
-                      "labels": [label],
-                      "data": {
-                          "type": "tm.Flow", "name": label,
-                          "protocol": "HTTPS" if is_encrypted else "Internal",
-                          "isEncrypted": is_encrypted, "isPublicNetwork": is_public,
-                          "hasOpenThreats": False, "threats": []
-                      }
-                  }
-
               cells = [
-                  {
-                      "id": "trust-boundary-net",
-                      "shape": "trust-boundary-box",
-                      "position": {"x": 240, "y": 30},
-                      "size": {"width": 720, "height": 490},
-                      "attrs": {"text": {"text": f"{repo_name} Trusted Application & Runtime Boundary"}},
-                      "data": {
-                          "type": "tm.Boundary",
-                          "name": f"{repo_name} Trusted Application & Runtime Boundary",
-                          "description": "Auto-generated starter boundary. Replace with your own diagram in threat-model/ or threat-model.json."
-                      }
-                  },
-                  make_actor("external-actor", "External Client / User", "Untrusted external user or API consumer.", 30, 140),
-                  make_process("app-process", f"{repo_name}\nApplication Service", "Core application logic and API handlers.", 280, 135),
-                  make_store("dep-store", "Dependencies & Secrets Store", "Third-party libraries and application credentials.", 540, 80),
-                  make_flow("flow-client-app", "External Requests", "external-actor", "app-process", is_public=True, is_encrypted=True),
-                  make_flow("flow-app-deps", "Package & Secret Access", "app-process", "dep-store", is_public=False, is_encrypted=False),
+                  {"id": "trust-boundary-net", "shape": "trust-boundary-box", "position": {"x": 240, "y": 30}, "size": {"width": 720, "height": 490}, "attrs": {"text": {"text": f"{repo_name} Trusted Boundary"}}, "data": {"type": "tm.Boundary", "name": f"{repo_name} Trusted Boundary"}},
+                  {"id": "external-actor", "shape": "actor", "position": {"x": 30, "y": 140}, "size": {"width": 150, "height": 80}, "attrs": {"text": {"text": "External Client"}}, "data": {"type": "tm.Actor", "name": "External Client", "threats": []}},
+                  {"id": "app-process", "shape": "process", "position": {"x": 280, "y": 135}, "size": {"width": 170, "height": 90}, "attrs": {"text": {"text": f"{repo_name} Service"}}, "data": {"type": "tm.Process", "name": f"{repo_name} Service", "hasOpenThreats": False, "threats": []}},
+                  {"id": "dep-store", "shape": "store", "position": {"x": 540, "y": 80}, "size": {"width": 180, "height": 80}, "attrs": {"text": {"text": "Dependencies & Secrets"}}, "data": {"type": "tm.Store", "name": "Dependencies & Secrets", "hasOpenThreats": False, "threats": []}},
+                  {"id": "flow-client-app", "shape": "flow", "source": {"cell": "external-actor"}, "target": {"cell": "app-process"}, "labels": ["External Requests"], "data": {"type": "tm.Flow", "name": "External Requests", "hasOpenThreats": False, "threats": []}},
               ]
-
               if has_db:
-                  cells.append(make_store("data-store", "Application Data Store", "Database schemas and persistent storage.", 760, 190))
-                  cells.append(make_flow("flow-app-db", "Read / Write Queries", "app-process", "data-store", is_public=False, is_encrypted=False))
-
+                  cells.append({"id": "data-store", "shape": "store", "position": {"x": 760, "y": 190}, "size": {"width": 180, "height": 80}, "attrs": {"text": {"text": "Application Data Store"}}, "data": {"type": "tm.Store", "name": "Application Data Store", "hasOpenThreats": False, "threats": []}})
               if has_infra:
-                  cells.append(make_process("infra-runtime", "Container & IaC Runtime", "Container image and infrastructure runtime.", 280, 360))
-                  cells.append(make_flow("flow-app-infra", "Runs On / Provisioned By", "app-process", "infra-runtime", is_public=False, is_encrypted=False))
-
+                  cells.append({"id": "infra-runtime", "shape": "process", "position": {"x": 280, "y": 360}, "size": {"width": 170, "height": 90}, "attrs": {"text": {"text": "Container & IaC Runtime"}}, "data": {"type": "tm.Process", "name": "Container & IaC Runtime", "hasOpenThreats": False, "threats": []}})
               if has_cicd:
-                  cells.append(make_process("cicd-pipeline", "CI/CD & Supply Chain", "Automated build, test, and deployment pipelines.", 560, 360))
-                  cells.append(make_flow("flow-cicd-app", "Build & Release", "cicd-pipeline", "app-process", is_public=False, is_encrypted=True))
+                  cells.append({"id": "cicd-pipeline", "shape": "process", "position": {"x": 560, "y": 360}, "size": {"width": 170, "height": 90}, "attrs": {"text": {"text": "CI/CD & Supply Chain"}}, "data": {"type": "tm.Process", "name": "CI/CD & Supply Chain", "hasOpenThreats": False, "threats": []}})
 
               cells_by_id = {c["id"]: c for c in cells}
-
               for key, item in risk_catalog.items():
                   if not item["triggered"]:
                       continue
+                  active_cards.append(("Starter Blueprint", item))
                   target_cell = cells_by_id.get(item["target_id"]) or cells_by_id["app-process"]
                   target_cell["data"]["hasOpenThreats"] = True
                   target_cell["data"]["threats"].append({
@@ -508,63 +346,80 @@ jobs:
                       "severity": item["highest_sev"],
                       "type": item["stride"],
                       "description": item["threat_scenario"],
-                      "mitigation": item["mitigation"]
+                      "mitigation": item["mitigation"],
                   })
-
-                  dd_findings.append(format_dd_card(item, "Starter Blueprint"))
 
               model = {
                   "version": "2.2.0",
-                  "summary": {
-                      "title": f"{repo_name} Starter STRIDE Threat Model (Blueprint)",
-                      "owner": "Security & Engineering",
-                      "description": (
-                          f"High-level starter threat model generated for {repo_name}. "
-                          "Developers: refine this diagram in OWASP Threat Dragon and save as threat-model.json, "
-                          "or commit your own diagrams (Draw.io, Mermaid/Markdown, Miro PNG/PDF) inside a threat-model/ folder."
-                      )
-                  },
-                  "detail": {
-                      "contributors": [],
-                      "diagrams": [{
-                          "id": 0,
-                          "title": f"{repo_name} High-Level Architecture (STRIDE)",
-                          "diagramType": "STRIDE",
-                          "cells": cells
-                      }]
-                  }
+                  "summary": {"title": f"{repo_name} Starter STRIDE Threat Model", "owner": "Security & Engineering"},
+                  "detail": {"contributors": [], "diagrams": [{"id": 0, "title": f"{repo_name} STRIDE DFD", "diagramType": "STRIDE", "cells": cells}]},
               }
+              Path(f"{repo_name}-starter-threat-model.json").write_text(json.dumps(model, indent=2), encoding="utf-8")
 
-              out_file = f"{repo_name}-starter-threat-model.json"
-              with open(out_file, "w", encoding="utf-8") as out:
-                  json.dump(model, out, indent=2)
-              print(f"Saved starter blueprint: {out_file}")
+          # 4. Build GitHub Actions Summary Table + SARIF
+          summary_lines.extend([
+              "| Mode / Tag | STRIDE Category | Architectural Threat Theme | Severity & Signals | Top Root Causes | Recommended Design Mitigation |",
+              "| :---: | :---: | :--- | :---: | :--- | :--- |",
+          ])
+          sarif_rules = []
+          sarif_results = []
+          sev_to_score = {"Critical": "9.1", "High": "7.5", "Medium": "5.3", "Low": "3.0"}
+          sev_to_lvl = {"Critical": "error", "High": "error", "Medium": "warning", "Low": "note"}
 
-          with open("dd-threat-model-import.json", "w", encoding="utf-8") as dd_out:
-              json.dump({"findings": dd_findings}, dd_out, indent=2)
-          print(f"Prepared {len(dd_findings)} structured threat cards for DefectDojo.")
+          for label, item in active_cards:
+              top_rc = "; ".join(f"{k} (x{v})" for k, v in sorted(item["root_causes"].items(), key=lambda x: -x[1])[:3])
+              summary_lines.append(
+                  f"| `{label}` | **{item['stride']}** | {item['title']} (`{item['target_name']}`) | **{item['highest_sev']}** ({item['signal_count']}) | {top_rc} | {item['mitigation']} |"
+              )
+              rid = f"stride/{item['target_id']}-{item['stride'].lower().replace(' ', '-')}"
+              tags = ["security", "threat-model", "stride"]
+              if item["primary_cwe"].isdigit():
+                  tags.append(f"external/cwe/cwe-{int(item['primary_cwe']):03d}")
+              sarif_rules.append({
+                  "id": rid,
+                  "shortDescription": {"text": f"[STRIDE: {item['stride']}] {item['title']}"},
+                  "fullDescription": {"text": item["threat_scenario"]},
+                  "help": {"text": f"{item['attack_path']} Fix: {item['mitigation']}"},
+                  "defaultConfiguration": {"level": sev_to_lvl.get(item["highest_sev"], "warning")},
+                  "properties": {"security-severity": sev_to_score.get(item["highest_sev"], "5.3"), "tags": tags},
+              })
+              uri_loc = (item["primary_file"] or "README.md").lstrip("/")
+              if os.path.isdir(uri_loc):
+                  uri_loc = "README.md"
+              sarif_results.append({
+                  "ruleId": rid,
+                  "level": sev_to_lvl.get(item["highest_sev"], "warning"),
+                  "message": {"text": f"[{label} | STRIDE: {item['stride']}] {item['title']} ({item['signal_count']} signals). Mitigation: {item['mitigation']}"},
+                  "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri_loc}, "region": {"startLine": 1}}}],
+              })
+
+          if not active_cards:
+              summary_lines.append("| `Verified` | **All STRIDE** | No undocumented architectural threat gaps detected | **Pass** | All triggered risk themes covered | Keep threat model updated on major changes |")
+
+          Path("stride-summary.md").write_text("\n".join(summary_lines) + "\n", encoding="utf-8")
+          sarif_doc = {
+              "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
+              "version": "2.1.0",
+              "runs": [{"tool": {"driver": {"name": "Hybrid-STRIDE-Threat-Model", "version": "2.0.0", "rules": sarif_rules}}, "results": sarif_results}],
+          }
+          Path("stride-threat-model.sarif").write_text(json.dumps(sarif_doc, indent=2), encoding="utf-8")
           EOF
 
+      - name: Publish STRIDE Threat Model Report to GitHub Actions Summary
+        if: always() && hashFiles('stride-summary.md') != ''
+        run: cat stride-summary.md >> $GITHUB_STEP_SUMMARY
+
+      - name: Upload STRIDE Threat Cards SARIF to GitHub Code Scanning
+        if: always() && hashFiles('stride-threat-model.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: stride-threat-model.sarif
+          category: stride-threat-model
+
       - name: Upload Starter Threat Dragon Blueprint Artifact (When No Human Model Exists)
-        if: hashFiles('node-goat-starter-threat-model.json') != ''
+        if: always() && hashFiles('node-goat-starter-threat-model.json') != ''
         uses: actions/upload-artifact@v4
         with:
           name: node-goat-starter-threat-model
           path: 'node-goat-starter-threat-model.json'
           retention-days: 30
-
-      - name: Import Threat Model Risk Summary to DefectDojo
-        if: hashFiles('dd-threat-model-import.json') != ''
-        run: |
-          curl -i --fail-with-body -X POST "${{ secrets.DEFECTDOJO_URL }}/api/v2/reimport-scan/" \
-            -H "Authorization: Token ${{ secrets.DEFECTDOJO_TOKEN }}" \
-            -F "scan_type=Generic Findings Import" \
-            -F "test_title=Threat Model & Risk Analysis" \
-            -F "service=threat-model-layer" \
-            -F "tags=threat-model,stride,nis2" \
-            -F "file=@dd-threat-model-import.json" \
-            -F "product_name=node-goat" \
-            -F "product_type_name=GitHub Repositories" \
-            -F "engagement_name=Scheduled CI Scans" \
-            -F "auto_create_context=true" \
-            -F "close_old_findings=true"
