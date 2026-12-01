@@ -51,10 +51,57 @@ LAYER_DISPLAY_INFO = {
 DSOMM_LEVEL_DEFINITIONS = [
     ("L1 (0-20%)", "Ad-Hoc", "No automated scanner or policy check active in CI/CD."),
     ("L2 (21-40%)", "Initial", "Scanner active, but critical P0 toxic paths or supply-chain malware exist."),
-    ("L3 (41-60%)", "Repeatable", "Automated CI scanning active; exploitable P1 High/Critical flaws remain open."),
-    ("L4 (61-80%)", "Managed", "Zero P0 & Zero P1 flaws in domain; only P2/P3 hardening backlog remains."),
-    ("L5 (81-100%)", "Optimized", "Zero P0/P1/P2 flaws + verified governance, SBOM & policy enforcement."),
+    ("L3 (41-60%)", "Repeatable", "Automated CI scanning active; exploitable P1 flaws remain or no targets scanned."),
+    ("L4 (61-80%)", "Managed", "Zero P0 & Zero P1 flaws in domain; automated triage active (P2/P3 backlog remains)."),
+    ("L5 (81-100%)", "Optimized", "Zero P0/P1/P2/P3 flaws + custom policies, full coverage & verified governance."),
 ]
+
+DSOMM_DOMAIN_PROGRESSION = [
+    (
+        "1. SAST (App Code)",
+        "L1: No SAST | L2: P0 toxic path open | L3: Semgrep/CodeQL active with P1 sinks open | L4: Zero P0/P1 sinks | L5: Zero P0-P3 + custom rules & PR blocking.",
+    ),
+    (
+        "2. IaC & CI/CD Hardening",
+        "L1: No IaC scan | L2: Secrets/privileged flaws (P0) | L3: Checkov active with P1 flaws | L4: Zero P0/P1 IaC flaws | L5: Zero P0-P3 (HEALTHCHECK, non-root USER, scoped GHA perms).",
+    ),
+    (
+        "3. DAST (Runtime App)",
+        "L1: No DAST | L2: Live P0 exploit verified | L3: ZAP baseline active with P1 alerts | L4: Zero P0/P1 runtime alerts | L5: Zero P0-P3 (CSP, HSTS, X-Frame-Options, SameSite).",
+    ),
+    (
+        "4. Container Security",
+        "L1: No image scan | L2: Malware/P0 image flaw | L3: Trivy image scan with P1 CVEs | L4: Zero P0/P1 + MCP CVE deduplication | L5: Zero P0-P3 via distroless/minimal base images.",
+    ),
+    (
+        "5. SCA & Dependency Tree",
+        "L1: No SCA | L2: Malware/P0 package | L3: Trivy FS active (P1 open or no lockfiles) | L4: Zero P0/P1 direct CVEs | L5: Zero P0-P3 + verified Direct/Transitive dependency graph.",
+    ),
+    (
+        "6. Source & Supply Chain",
+        "L1: No repo checks | L2: Scorecard <40% (no branch protection/unpinned actions) | L3: 40-60% checks passed | L4: 61-80% passed (SHA-pinned actions, Dependabot) | L5: >80% passed + signed provenance.",
+    ),
+    (
+        "7. Threat Modeling",
+        "L1: No threat model | L2: Manual/stale docs | L3: Automated STRIDE DFD workflow active | L4: STRIDE controls verified with zero P0/P1 sinks | L5: Continuous threat-to-test traceability.",
+    ),
+    (
+        "8. DevSecOps Gate & Triage",
+        "L1: Raw scanner spam | L2: Gate failing on P0 | L3: Basic ingestion without deduplication | L4: MCP root-cause grouping + DefectDojo sync + P0 gate | L5: Zero P0/P1 + strict P1 release gate.",
+    ),
+]
+
+SCORECARD_GUIDANCE = {
+    "BranchProtectionID": ("High", "Enable branch protection on default branch (require PR reviews & status checks)."),
+    "PinnedDependenciesID": ("High", "Pin third-party GitHub Actions & base images to full 40-char commit SHAs."),
+    "TokenPermissionsID": ("High", "Declare explicit least-privilege `permissions: contents: read` at workflow top level."),
+    "DependencyUpdateToolID": ("Medium", "Configure Dependabot or Renovate (`.github/dependabot.yml`) for automated PR bumps."),
+    "CodeReviewID": ("Medium", "Enforce mandatory peer code review approval before merging pull requests."),
+    "SecurityPolicyID": ("Low", "Add a complete `SECURITY.md` vulnerability disclosure policy with contact & SLA details."),
+    "FuzzingID": ("Low", "Integrate continuous fuzzing (e.g., OSS-Fuzz / ClusterFuzzLite) for parsers & input handlers."),
+    "CIIBestPracticesID": ("Low", "Register repository with OpenSSF Best Practices badge criteria."),
+    "MaintainedID": ("Info", "Repository activity metric (automatically improves as commit/issue history matures)."),
+}
 
 
 def _normalize_cwe(raw_cwe: Any) -> str:
@@ -81,13 +128,19 @@ def _clean_semgrep_text(text: str) -> str:
     return cleaned.strip()
 
 
-def _smart_title(text: str, max_len: int = 125) -> str:
+def _short_semgrep_name(rule_id: str, cwe: str) -> str:
+    """Converts `semgrep/php.lang.security.injection.tainted-sql-string` -> `Tainted Sql String (CWE-89)`."""
+    slug = rule_id.split(".")[-1].replace("-", " ").replace("_", " ").title()
+    return f"{slug} (CWE-{cwe})" if cwe else slug
+
+
+def _smart_title(text: str, max_len: int = 115) -> str:
     """Truncates cleanly at a sentence or word boundary without cutting words in half."""
     clean = " ".join((text or "").split())
     if len(clean) <= max_len:
         return clean
     first_sentence = clean.split(". ")[0]
-    if 25 <= len(first_sentence) <= max_len:
+    if 20 <= len(first_sentence) <= max_len:
         return first_sentence + "."
     cut = clean[: max_len - 3].rsplit(" ", 1)[0]
     return f"{cut}..."
@@ -192,7 +245,7 @@ def parse_staged_artifacts(stage_dir: Path) -> tuple[list[dict[str, Any]], dict[
     """
     findings: list[dict[str, Any]] = []
     governance_checks: list[dict[str, Any]] = []
-    has_sca_graph = False
+    sca_targets_scanned: list[str] = []
 
     # 1. SARIF inputs (CodeQL / Semgrep -> code-layer, Scorecard -> governance-posture)
     for pattern, default_layer, prefix in [
@@ -236,12 +289,18 @@ def parse_staged_artifacts(stage_dir: Path) -> tuple[list[dict[str, Any]], dict[
                     file_path = (loc.get("artifactLocation") or {}).get("uri") or ""
                     line = (loc.get("region") or {}).get("startLine") or 1
 
+                    short_label = _short_semgrep_name(rule_id, cwe)
                     full_desc = _clean_semgrep_text(
                         (rule_meta.get("fullDescription") or {}).get("text")
-                        or (rule_meta.get("shortDescription") or {}).get("text")
                         or msg_text
                     )
                     help_text = _clean_semgrep_text((rule_meta.get("help") or {}).get("text") or "")
+                    if not help_text:
+                        # Extract remediation sentence from message if present (e.g. "Instead, use...")
+                        sentences = [s.strip() for s in msg_text.split(". ") if s.strip()]
+                        remed_sentences = [s for s in sentences if any(k in s.lower() for k in ("instead", "use ", "ensure", "pin ", "sanitize", "escape", "avoid"))]
+                        help_text = ". ".join(remed_sentences) if remed_sentences else f"Sanitize untrusted input and remediate `{rule_id}` at `{file_path}:{line}`."
+
                     help_uri = rule_meta.get("helpUri") or ""
                     refs = [help_uri] if help_uri else []
                     if cwe.isdigit():
@@ -251,7 +310,8 @@ def parse_staged_artifacts(stage_dir: Path) -> tuple[list[dict[str, Any]], dict[
                         "layer": default_layer,
                         "tool": "CodeQL" if "codeql" in path.stem.lower() else "Semgrep",
                         "rule_id": rule_id,
-                        "title": f"{prefix} {_smart_title(raw_msg)}",
+                        "short_title": f"{prefix} {short_label}",
+                        "title": f"{prefix} {short_label}: {_smart_title(raw_msg, 85)}",
                         "severity": sev,
                         "cwe": cwe,
                         "cve": "",
@@ -263,7 +323,7 @@ def parse_staged_artifacts(stage_dir: Path) -> tuple[list[dict[str, Any]], dict[
                         "endpoints": [],
                         "malware": False,
                         "detail_text": full_desc,
-                        "remediation_text": help_text or f"Review and remediate `{rule_id}` at `{file_path}:{line}`.",
+                        "remediation_text": help_text,
                         "references": list(dict.fromkeys(refs)),
                     })
 
@@ -276,8 +336,8 @@ def parse_staged_artifacts(stage_dir: Path) -> tuple[list[dict[str, Any]], dict[
             data = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
             for result in data.get("Results") or []:
                 target = result.get("Target") or ""
-                if layer == "dependency-layer":
-                    has_sca_graph = True
+                if layer == "dependency-layer" and target:
+                    sca_targets_scanned.append(target)
                 graph_lookup = _resolve_trivy_result_graph(result, target) if layer == "dependency-layer" else {}
 
                 for vuln in result.get("Vulnerabilities") or []:
@@ -330,15 +390,13 @@ def parse_staged_artifacts(stage_dir: Path) -> tuple[list[dict[str, Any]], dict[
                     if fixed:
                         if dep_type == "Transitive" and top_parent:
                             fix_advice = (
-                                f"Transitive dependency (`{dep_chain}`). Upgrade top-level parent `{top_parent}` "
-                                f"or apply an override/resolution for `{pkg}` -> `{fixed}`."
+                                f"Upgrade parent `{top_parent}` or override `{pkg}` -> `{fixed}` (`{dep_chain}`)."
                             )
                         else:
                             fix_advice = f"Upgrade `{pkg}` from `{installed}` to `{fixed}`."
                     else:
                         fix_advice = (
-                            f"No upstream patch version reported yet for `{pkg_full}` ({dep_type}); "
-                            "verify function reachability to rule out false positive or restrict exposure."
+                            f"No upstream patch yet for `{pkg_full}` ({dep_type}); verify reachability or restrict exposure."
                         )
 
                     raw_vuln_title = vuln.get("Title") or cve
@@ -346,7 +404,8 @@ def parse_staged_artifacts(stage_dir: Path) -> tuple[list[dict[str, Any]], dict[
                         "layer": layer,
                         "tool": "Trivy",
                         "rule_id": cve,
-                        "title": f"{prefix} {cve}: {_smart_title(raw_vuln_title, 105)}",
+                        "short_title": f"{prefix} {cve} ({pkg})",
+                        "title": f"{prefix} {cve}: {_smart_title(raw_vuln_title, 95)}",
                         "severity": "Critical" if is_mal else sev,
                         "cwe": cwe,
                         "cve": cve,
@@ -377,11 +436,13 @@ def parse_staged_artifacts(stage_dir: Path) -> tuple[list[dict[str, Any]], dict[
                 line_range = check.get("file_line_range") or [1]
                 fline = max(int(line_range[0] or 1), 1)
                 cname = check.get("check_name") or cid
+                tag_lbl = "[Secret]" if is_secret else "[IaC]"
                 findings.append({
                     "layer": "iac-cicd-layer",
                     "tool": "Checkov",
                     "rule_id": cid,
-                    "title": f"[{'Secret' if is_secret else 'IaC'}] {_smart_title(cname, 110)}",
+                    "short_title": f"{tag_lbl} {_smart_title(cname, 55)} ({cid})",
+                    "title": f"{tag_lbl} {_smart_title(cname, 105)}",
                     "severity": "High" if is_secret else "Medium",
                     "cwe": "798" if is_secret else "",
                     "cve": "",
@@ -393,7 +454,7 @@ def parse_staged_artifacts(stage_dir: Path) -> tuple[list[dict[str, Any]], dict[
                     "endpoints": [],
                     "malware": False,
                     "detail_text": f"Checkov policy `{cid}` failed in `{fpath}` (line {fline}): {cname}.",
-                    "remediation_text": f"Follow Checkov guideline for `{cid}` to harden `{fpath}` at line {fline}.",
+                    "remediation_text": f"Apply Checkov `{cid}` hardening in `{fpath}:{fline}`.",
                     "references": [guideline] if guideline else [],
                 })
 
@@ -417,11 +478,13 @@ def parse_staged_artifacts(stage_dir: Path) -> tuple[list[dict[str, Any]], dict[
                 if cwe.isdigit() and int(cwe) > 0:
                     refs.append(f"https://cwe.mitre.org/data/definitions/{cwe}.html")
 
+                alert_name = alert.get("name") or "ZAP Alert"
                 findings.append({
                     "layer": "runtime-layer",
                     "tool": "OWASP ZAP",
                     "rule_id": f"ZAP-{alert.get('pluginid') or '0'}",
-                    "title": f"[DAST] {_smart_title(alert.get('name') or 'ZAP Alert', 110)}",
+                    "short_title": f"[DAST] {_smart_title(alert_name, 55)}",
+                    "title": f"[DAST] {_smart_title(alert_name, 105)}",
                     "severity": risk_map.get(risk, "Medium"),
                     "cwe": cwe if (cwe.isdigit() and int(cwe) > 0) else "",
                     "cve": "",
@@ -432,7 +495,7 @@ def parse_staged_artifacts(stage_dir: Path) -> tuple[list[dict[str, Any]], dict[
                     "line": 1,
                     "endpoints": endpoints,
                     "malware": False,
-                    "detail_text": _clean_html(alert.get("desc") or alert.get("name") or ""),
+                    "detail_text": _clean_html(alert.get("desc") or alert_name),
                     "remediation_text": _clean_html(alert.get("solution") or "") or "Apply recommended HTTP/runtime hardening.",
                     "references": list(dict.fromkeys(refs)),
                 })
@@ -442,7 +505,7 @@ def parse_staged_artifacts(stage_dir: Path) -> tuple[list[dict[str, Any]], dict[
         "failed_checks": sum(1 for g in governance_checks if not g["passed"]),
         "passed_checks": sum(1 for g in governance_checks if g["passed"]),
         "checks": governance_checks,
-        "has_sca_graph": has_sca_graph,
+        "sca_targets_scanned": sorted(set(sca_targets_scanned)),
     }
     return findings, gov_summary
 
@@ -608,12 +671,12 @@ def correlate_and_prioritize(findings: list[dict[str, Any]], gov_summary: dict[s
 
 def compute_dsomm_scores(triage_summary: dict[str, Any], enabled_layers: set[str], gov_summary: dict[str, Any]) -> dict[str, Any]:
     """
-    Evidence-Based 8-Domain OWASP DSOMM Scoring & Actionable Improvement Rubric:
+    Calibrated 8-Domain OWASP DSOMM Scoring & Actionable Improvement Rubric:
     - Level 1 (0-20%): Ad-hoc / no automated control.
-    - Level 2 (21-40%): Basic scanner configured, high unmitigated risk (P0 > 0).
-    - Level 3 (41-60%): Automated CI scanning active, but P1 exploitable findings remain open.
-    - Level 4 (61-80%): Zero P0 & Zero P1 findings in domain; only P2/P3 backlog remains.
-    - Level 5 (81-100%): Zero P0/P1/P2 findings + verified governance/dependency-tree hygiene.
+    - Level 2 (21-40%): Scanner active, but P0 toxic paths or malware exist.
+    - Level 3 (41-60%): Automated CI scanning active, but P1 exploitable flaws remain OR domain had 0 scanned targets.
+    - Level 4 (61-80%): Zero P0 & Zero P1 flaws in domain; automated triage active (default ceiling for standard CI scans).
+    - Level 5 (81-100%): Zero P0-P3 debt + advanced custom policies, full severity coverage & verified governance.
     """
     findings = triage_summary["findings"]
     pb = triage_summary["priority_breakdown"]
@@ -625,6 +688,7 @@ def compute_dsomm_scores(triage_summary: dict[str, Any], enabled_layers: set[str
         control_evidence: str,
         l4_target: str,
         l5_target: str,
+        has_targets: bool = True,
     ) -> dict[str, Any]:
         items = [f for f in findings if f["layer"] == layer_name]
         p0 = sum(1 for f in items if f["priority"] == "P0")
@@ -633,30 +697,29 @@ def compute_dsomm_scores(triage_summary: dict[str, Any], enabled_layers: set[str
         p3 = sum(1 for f in items if f["priority"] == "P3")
 
         if not control_enabled:
-            score = 15.0
-            level = 1
-            status_label = "L1 Ad-Hoc"
+            score, level, status_label = 15.0, 1, "L1 Ad-Hoc"
             next_step = f"Enable automated CI scanning for {DSOMM_AXIS_LABELS[key]} to reach L2-L3."
+        elif not has_targets:
+            score, level, status_label = 60.0, 3, "L3 Baseline"
+            next_step = f"Scanner active, but 0 target manifests/files detected in repo; add lockfiles/targets to verify L4."
         elif p0 > 0:
             score = max(25.0, round(40.0 - min(p0 * 5.0, 15.0), 1))
-            level = 2
-            status_label = "L2 Initial"
+            level, status_label = 2, "L2 Initial"
             next_step = f"Eliminate {p0} P0 toxic/malware finding(s) to advance to L3."
         elif p1 > 0:
             score = max(45.0, round(60.0 - min(p1 * 0.5, 15.0), 1))
-            level = 3
-            status_label = "L3 Repeatable"
+            level, status_label = 3, "L3 Repeatable"
             next_step = f"Remediate {p1} P1 finding(s) ({l4_target}) to reach L4."
-        elif p2 > 0:
-            score = max(65.0, round(80.0 - min(p2 * 0.4, 15.0), 1))
-            level = 4
-            status_label = "L4 Managed"
-            next_step = f"Resolve {p2} P2 finding(s) and {l5_target} to achieve L5."
+        elif p2 > 0 or p3 > 0:
+            # Cap at L4 Managed (65-78%) while P2/P3 backlog remains
+            penalty = min(p2 * 0.3 + p3 * 0.4, 13.0)
+            score = max(65.0, round(78.0 - penalty, 1))
+            level, status_label = 4, "L4 Managed"
+            next_step = f"Clear {p2} P2 & {p3} P3 item(s) and {l5_target} to reach L5."
         else:
-            score = max(85.0, round(100.0 - min(p3 * 1.0, 15.0), 1))
-            level = 5
-            status_label = "L5 Optimized"
-            next_step = f"Maintain zero P0-P2 flaws; clear remaining {p3} P3 item(s)." if p3 else "Target state achieved (L5)."
+            # Zero open findings on standard scan -> L4 Managed (80%), reserving L5 for custom rules/full governance
+            score, level, status_label = 80.0, 4, "L4 Managed"
+            next_step = f"Zero open findings; {l5_target} to advance from L4 to L5 Optimized."
 
         return {
             "axis_key": key,
@@ -669,6 +732,8 @@ def compute_dsomm_scores(triage_summary: dict[str, Any], enabled_layers: set[str
             "improvement_action": next_step,
         }
 
+    sca_targets = gov_summary.get("sca_targets_scanned") or []
+
     domains: list[dict[str, Any]] = [
         _evaluate_domain(
             "Static_Depth_Apps",
@@ -676,7 +741,7 @@ def compute_dsomm_scores(triage_summary: dict[str, Any], enabled_layers: set[str
             "sast" in enabled_layers,
             "CodeQL / Semgrep SAST active on PR & schedule",
             "sanitize SQLi/CmdInj/XSS/GHA sinks",
-            "enforce custom security rules & zero P2",
+            "add custom org Semgrep/CodeQL rules & strict PR blocking",
         ),
         _evaluate_domain(
             "Static_Depth_Infra",
@@ -684,7 +749,7 @@ def compute_dsomm_scores(triage_summary: dict[str, Any], enabled_layers: set[str
             "iac" in enabled_layers,
             "Checkov IaC, Dockerfile & GHA policy scanner active",
             "remove hardcoded secrets & privileged containers",
-            "add Docker HEALTHCHECK, non-root USER & GHA permissions",
+            "enforce Docker HEALTHCHECK, non-root USER & scoped GHA perms",
         ),
         _evaluate_domain(
             "Dynamic_Depth_Apps",
@@ -692,7 +757,7 @@ def compute_dsomm_scores(triage_summary: dict[str, Any], enabled_layers: set[str
             "dast" in enabled_layers,
             "Ephemeral Docker + OWASP ZAP baseline DAST active",
             "patch runtime High/Critical endpoints",
-            "enforce CSP, HSTS, X-Frame-Options & SameSite cookies",
+            "run authenticated ZAP active scan & enforce CSP/HSTS headers",
         ),
         _evaluate_domain(
             "Dynamic_Depth_Container",
@@ -700,42 +765,18 @@ def compute_dsomm_scores(triage_summary: dict[str, Any], enabled_layers: set[str
             "container" in enabled_layers,
             "Trivy container image scan + MCP CVE deduplication",
             "patch runtime-reachable container CVEs",
-            "migrate to minimal distroless/slim base images",
+            "adopt distroless/minimal base images & image signing",
+        ),
+        _evaluate_domain(
+            "Patch_Management_SCA",
+            "dependency-layer",
+            "sca" in enabled_layers,
+            f"Trivy FS + Dependency Graph ({', '.join(sca_targets) if sca_targets else 'no lockfile in repo'})",
+            "upgrade vulnerable Direct dependencies",
+            "enable Medium/Low SCA checks, VEX triage & automated Renovate PRs",
+            has_targets=bool(sca_targets),
         ),
     ]
-
-    # 5. SCA & Dependency Tree
-    sca_items = [f for f in findings if f["layer"] == "dependency-layer"]
-    sca_p0 = sum(1 for f in sca_items if f["priority"] == "P0")
-    sca_p1 = sum(1 for f in sca_items if f["priority"] == "P1")
-    sca_p2 = sum(1 for f in sca_items if f["priority"] == "P2")
-    sca_p3 = sum(1 for f in sca_items if f["priority"] == "P3")
-    has_sca_graph = gov_summary.get("has_sca_graph", False)
-    if "sca" not in enabled_layers:
-        sca_score, sca_lvl, sca_status, sca_next = 15.0, 1, "L1 Ad-Hoc", "Enable Trivy FS lockfile scanning + dependency-tree resolution."
-    elif sca_p0 > 0 or sca_p1 > 0:
-        sca_score = max(45.0, round(60.0 - (sca_p0 * 10.0 + sca_p1 * 2.0), 1))
-        sca_lvl, sca_status = 3, "L3 Repeatable"
-        sca_next = f"Upgrade {sca_p0 + sca_p1} direct vulnerable package(s) in lockfiles to reach L4."
-    elif sca_p2 > 0:
-        sca_score = max(65.0, round(80.0 - sca_p2 * 1.5, 1))
-        sca_lvl, sca_status = 4, "L4 Managed"
-        sca_next = f"Triage/upgrade {sca_p2} transitive dependency CVE(s) via parent updates to reach L5."
-    elif not has_sca_graph:
-        sca_score, sca_lvl, sca_status, sca_next = 78.0, 4, "L4 Managed", "Stage Trivy FS lockfile graph for dependency-tree verification to reach L5."
-    else:
-        sca_score, sca_lvl, sca_status, sca_next = 95.0, 5, "L5 Optimized", "Zero open SCA CVEs & dependency graph verified (L5)."
-
-    domains.append({
-        "axis_key": "Patch_Management_SCA",
-        "label": DSOMM_AXIS_LABELS["Patch_Management_SCA"],
-        "score_pct": sca_score,
-        "level": sca_lvl,
-        "status_label": sca_status,
-        "counts": {"P0": sca_p0, "P1": sca_p1, "P2": sca_p2, "P3": sca_p3},
-        "evidence": f"Trivy FS + Dependency Graph ({'verified' if has_sca_graph else 'not staged'})",
-        "improvement_action": sca_next,
-    })
 
     # 6. Source & Supply Chain
     gov_total = max(gov_summary.get("total_checks", 1), 1)
@@ -752,7 +793,7 @@ def compute_dsomm_scores(triage_summary: dict[str, Any], enabled_layers: set[str
         "status_label": sc_status,
         "counts": {"P0": 0, "P1": 0, "P2": gov_failed, "P3": 0},
         "evidence": f"OpenSSF Scorecard ({gov_total - gov_failed}/{gov_total} checks passed)",
-        "improvement_action": "Pin GitHub Actions to 40-char commit SHAs, enable branch protection & Renovate/Dependabot.",
+        "improvement_action": "Pin GitHub Actions to 40-char SHAs, enable branch protection & Dependabot.",
     })
 
     # 7. Threat Modeling
@@ -780,9 +821,9 @@ def compute_dsomm_scores(triage_summary: dict[str, Any], enabled_layers: set[str
         gate_next = f"CI Gate blocked on {pb['P0']} P0 finding(s); remediate toxic paths first."
     elif pb["P1"] > 0:
         gate_score, gate_lvl, gate_status = 72.0, 4, "L4 Managed"
-        gate_next = f"MCP deduplication & DefectDojo sync active; enforce P1 gate ({pb['P1']} open) for L5."
+        gate_next = f"MCP grouping & DefectDojo sync active; tighten CI gate to block P1 ({pb['P1']} open) for L5."
     else:
-        gate_score, gate_lvl, gate_status = 96.0, 5, "L5 Optimized"
+        gate_score, gate_lvl, gate_status = 88.0, 5, "L5 Optimized"
         gate_next = "MCP correlation, DefectDojo sync & zero-P0/P1 gate verified (L5)."
 
     domains.append({
@@ -930,8 +971,9 @@ def generate_job_summary_markdown(repo_name: str, triage: dict[str, Any], maturi
 
 def generate_executive_pdf(repo_name: str, triage: dict[str, Any], maturity: dict[str, Any], out_dir: Path) -> None:
     """
-    Generates a 3-Page Management, Audit & Engineering Maturity PDF with structured tables,
-    layer-by-layer consolidation math, DSOMM L1-L5 rubric, and actionable remediation feedback.
+    Generates a 4-Page Management, Audit & Engineering Maturity PDF with structured tables,
+    layer-by-layer consolidation math, DSOMM L1-L5 rubric, concise engineering playbook,
+    enriched supply-chain guidance, and an 8-domain L1-L5 progression reference guide.
     """
     try:
         import matplotlib
@@ -998,7 +1040,7 @@ def generate_executive_pdf(repo_name: str, triage: dict[str, Any], maturity: dic
             ("Overall DSOMM Maturity", f"{dsomm['Overall_Pct']}% ({dsomm['Overall_Level']}) - Average across 8 DevSecOps domains"),
             ("Consolidation Summary", f"{triage['raw_count']} raw alerts -> {triage['triaged_count']} triaged issues ({triage['noise_reduction_pct']}% reduction; {triage['audit_log']['eliminated_duplicates']} duplicates merged)"),
             ("Cross-Layer Correlation", corr["explanation"]),
-            ("Priority Queue", f"P0 (Immediate): {pb['P0']} | P1 (High/Exploitable): {pb['P1']} | P2 (Static/Transitive): {pb['P2']} | P3 (Hygiene): {pb['P3']}"),
+            ("Priority Queue (Risk)", f"P0 (Toxic/Malware): {pb['P0']} | P1 (Exploitable Crit/High): {pb['P1']} | P2 (Static/Transitive): {pb['P2']} | P3 (Hygiene): {pb['P3']}"),
             ("Technical Severities", f"Critical: {sb['Critical']} | High: {sb['High']} | Medium: {sb['Medium']} | Low: {sb['Low']} | Info: {sb['Informational']}"),
         ]
         for k, v in rows:
@@ -1063,16 +1105,16 @@ def generate_executive_pdf(repo_name: str, triage: dict[str, Any], maturity: dic
             r.cell(_pdf_safe(d["evidence"]))
             r.cell(_pdf_safe(d["improvement_action"]))
 
-    # --- PAGE 3: ENGINEERING REMEDIATION PLAYBOOK & GOVERNANCE GAPS ---
+    # --- PAGE 3: CONCISE ENGINEERING PLAYBOOK & SUPPLY CHAIN GOVERNANCE ---
     pdf.add_page()
     pdf.set_font("Helvetica", "B", 12)
     pdf.set_text_color(20, 45, 85)
     pdf.cell(0, 7.5, "6. Prioritized Engineering Remediation Playbook (Top 16 Root Issues)", ln=True)
     pdf.set_font("Helvetica", "", 7.6)
     pdf.set_text_color(20, 20, 20)
-    with pdf.table(col_widths=(24, 54, 48, 64), text_align=("CENTER", "LEFT", "LEFT", "LEFT"), line_height=4.6) as table:
+    with pdf.table(col_widths=(24, 52, 48, 66), text_align=("CENTER", "LEFT", "LEFT", "LEFT"), line_height=4.6) as table:
         hdr = table.row()
-        for h in ("Priority / Sev", "Issue & Rule/CVE", "Location / Dependency Path", "Concrete Engineering Fix"):
+        for h in ("Priority / Sev", "Vulnerability & Rule/CVE", "Location / Dependency Path", "Concrete Engineering Fix"):
             hdr.cell(h)
         for f in triage["findings"][:16]:
             loc_info = (
@@ -1080,34 +1122,61 @@ def generate_executive_pdf(repo_name: str, triage: dict[str, Any], maturity: dic
                 if f.get("dependency_chain")
                 else f"{f['file_path']}:{f['line']}"
             )
+            short_issue = f.get("short_title") or f["title"]
             r = table.row()
             r.cell(f"{f['priority']} | {f['severity']}")
-            r.cell(_pdf_safe(f"{f['title']} [{f['rule_id']}]"))
+            r.cell(_pdf_safe(f"{short_issue}\n[{f['rule_id']}]"))
             r.cell(_pdf_safe(loc_info[:95]))
-            r.cell(_pdf_safe(f["remediation_text"][:130]))
+            r.cell(_pdf_safe(f["remediation_text"][:125]))
 
     gov = triage["audit_log"].get("governance_posture_excluded_from_code_tickets") or {}
     failed_gov = [c for c in (gov.get("checks") or []) if not c.get("passed")]
     if failed_gov:
-        unique_gov: dict[str, str] = {}
+        gov_counts: dict[str, dict[str, Any]] = {}
         for c in failed_gov:
             rid = c.get("rule_id") or "Governance"
-            if rid not in unique_gov:
-                unique_gov[rid] = c.get("summary") or ""
+            if rid not in gov_counts:
+                gov_counts[rid] = {"count": 0, "summary": c.get("summary") or ""}
+            gov_counts[rid]["count"] += 1
+
         pdf.ln(3.5)
         pdf.set_font("Helvetica", "B", 11)
         pdf.set_text_color(20, 45, 85)
-        pdf.cell(0, 7, "7. Supply-Chain & Repository Governance Gaps (OpenSSF Scorecard)", ln=True)
-        pdf.set_font("Helvetica", "", 7.8)
+        pdf.cell(0, 7, "7. Supply-Chain & Repository Governance Hardening (OpenSSF Scorecard)", ln=True)
+        pdf.set_font("Helvetica", "", 7.6)
         pdf.set_text_color(20, 20, 20)
-        with pdf.table(col_widths=(48, 142), text_align=("LEFT", "LEFT"), line_height=4.5) as table:
+        with pdf.table(col_widths=(42, 20, 56, 72), text_align=("LEFT", "CENTER", "LEFT", "LEFT"), line_height=4.5) as table:
             hdr = table.row()
-            hdr.cell("Scorecard Policy")
-            hdr.cell("Audit Finding & Recommended Repository Hardening")
-            for rid, summ in list(unique_gov.items())[:8]:
+            for h in ("Scorecard Check", "Impact / Hits", "Detected Gap", "Recommended Pulumi / GitHub Fix"):
+                hdr.cell(h)
+            for rid, info in list(gov_counts.items())[:9]:
+                impact, fix_txt = SCORECARD_GUIDANCE.get(rid, ("Medium", "Remediate repository supply-chain policy per OpenSSF guidelines."))
                 r = table.row()
                 r.cell(_pdf_safe(rid))
-                r.cell(_pdf_safe(summ))
+                r.cell(f"{impact} ({info['count']})")
+                r.cell(_pdf_safe(info["summary"][:80]))
+                r.cell(_pdf_safe(fix_txt))
+
+    # --- PAGE 4: 8-DOMAIN L1-L5 PROGRESSION REFERENCE GUIDE ---
+    pdf.add_page()
+    pdf.set_font("Helvetica", "B", 12)
+    pdf.set_text_color(20, 45, 85)
+    pdf.cell(0, 7.5, "8. OWASP DSOMM 8-Domain Reference & Level Progression Guide (L1 -> L5)", ln=True)
+    pdf.set_font("Helvetica", "", 8.2)
+    pdf.set_text_color(60, 60, 60)
+    pdf.cell(0, 5, "Defines each DevSecOps domain and the exact technical criteria required to advance from Level 1 to Level 5.", ln=True)
+    pdf.ln(2)
+
+    pdf.set_font("Helvetica", "", 7.8)
+    pdf.set_text_color(20, 20, 20)
+    with pdf.table(col_widths=(44, 146), text_align=("LEFT", "LEFT"), line_height=4.8) as table:
+        hdr = table.row()
+        hdr.cell("OWASP DSOMM Domain")
+        hdr.cell("Maturity Progression Criteria (L1 -> L2 -> L3 -> L4 -> L5)")
+        for dom_name, prog_desc in DSOMM_DOMAIN_PROGRESSION:
+            r = table.row()
+            r.cell(_pdf_safe(dom_name))
+            r.cell(_pdf_safe(prog_desc))
 
     pdf.output(str(out_dir / "management-maturity-report.pdf"))
 
