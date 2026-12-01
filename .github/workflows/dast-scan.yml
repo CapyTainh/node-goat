@@ -5,6 +5,17 @@ on:
       - "Stage 1: Static, SCA, Container & Supply Chain Scan"
     types: [completed]
   workflow_dispatch:
+    inputs:
+      target_url:
+        description: "Optional external/staging URL to scan directly (leave empty to build & scan local container)"
+        required: false
+        default: ""
+        type: string
+      target_port:
+        description: "Optional container port override (e.g. 80, 3000, 4000, 8080; leave empty for auto-detect)"
+        required: false
+        default: ""
+        type: string
 
 jobs:
   ephemeral-dast:
@@ -18,10 +29,13 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Detect Runtime Target (Dockerfile or docker-compose)
+      - name: Detect Runtime Target (Manual URL, Dockerfile, or docker-compose)
         id: detect_target
         run: |
-          if [ -f "Dockerfile" ]; then
+          MANUAL_URL="${{ inputs.target_url }}"
+          if [ -n "$MANUAL_URL" ]; then
+            echo "mode=external_url" >> $GITHUB_OUTPUT
+          elif [ -f "Dockerfile" ]; then
             echo "mode=dockerfile" >> $GITHUB_OUTPUT
           elif [ -f "docker-compose.yml" ] || [ -f "docker-compose.yaml" ]; then
             echo "mode=compose" >> $GITHUB_OUTPUT
@@ -29,31 +43,65 @@ jobs:
             echo "mode=none" >> $GITHUB_OUTPUT
           fi
 
-      - name: Build & Start Ephemeral Application Container
+      - name: Build, Start & Auto-Detect Live Runtime Port
         if: steps.detect_target.outputs.mode != 'none'
         id: start_app
         run: |
-          TARGET_PORT=3000
-          if [ "${{ steps.detect_target.outputs.mode }}" = "dockerfile" ]; then
-            EXPOSED=$(grep -iE '^EXPOSE\s+[0-9]+' Dockerfile | head -n1 | grep -oE '[0-9]+' | head -n1 || true)
-            if [ -n "$EXPOSED" ]; then
-              TARGET_PORT="$EXPOSED"
-            fi
-            docker build -t ephemeral-dast-app:ci .
-            docker run -d --name dast-target -p "127.0.0.1:${TARGET_PORT}:${TARGET_PORT}" ephemeral-dast-app:ci
-          else
-            docker compose up -d
+          MODE="${{ steps.detect_target.outputs.mode }}"
+          MANUAL_URL="${{ inputs.target_url }}"
+          MANUAL_PORT="${{ inputs.target_port }}"
+
+          if [ "$MODE" = "external_url" ]; then
+            echo "Using manually supplied target URL: $MANUAL_URL"
+            echo "target_url=$MANUAL_URL" >> $GITHUB_OUTPUT
+            exit 0
           fi
 
-          echo "Waiting for application on port $TARGET_PORT..."
-          for i in $(seq 1 30); do
-            if curl -sSf "http://127.0.0.1:${TARGET_PORT}" >/dev/null 2>&1; then
-              echo "Application ready on http://127.0.0.1:${TARGET_PORT}"
-              break
-            fi
+          CANDIDATE_PORTS=""
+          if [ -n "$MANUAL_PORT" ]; then
+            CANDIDATE_PORTS="$MANUAL_PORT"
+          fi
+
+          if [ "$MODE" = "dockerfile" ]; then
+            docker build -t ephemeral-dast-app:ci .
+
+            FILE_PORTS=$(grep -iE '^EXPOSE\s+' Dockerfile | grep -oE '[0-9]+' || true)
+            IMG_PORTS=$(docker inspect --format='{{range $p, $conf := .Config.ExposedPorts}}{{$p}} {{end}}' ephemeral-dast-app:ci 2>/dev/null | grep -oE '[0-9]+' || true)
+            ALL_PORTS=$(echo "$CANDIDATE_PORTS $FILE_PORTS $IMG_PORTS 80 3000 4000 5000 8000 8080 8888" | tr ' ' '\n' | awk '!seen[$0]++' | grep -E '^[0-9]+$' || true)
+
+            PORT_FLAGS=""
+            for P in $ALL_PORTS; do
+              PORT_FLAGS="$PORT_FLAGS -p 127.0.0.1:${P}:${P}"
+            done
+
+            echo "Starting container with mapped ports: $ALL_PORTS"
+            docker run -d --name dast-target $PORT_FLAGS ephemeral-dast-app:ci
+          else
+            docker compose up -d
+            COMPOSE_PORTS=$(docker ps --format '{{.Ports}}' | grep -oE ':[0-9]+->' | tr -d ':->' || true)
+            ALL_PORTS=$(echo "$CANDIDATE_PORTS $COMPOSE_PORTS 80 3000 4000 5000 8000 8080 8888" | tr ' ' '\n' | awk '!seen[$0]++' | grep -E '^[0-9]+$' || true)
+          fi
+
+          RESOLVED_URL=""
+          for i in $(seq 1 35); do
+            for P in $ALL_PORTS; do
+              CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 2 "http://127.0.0.1:${P}/" || true)
+              if [ "$CODE" != "000" ] && [ -n "$CODE" ]; then
+                RESOLVED_URL="http://127.0.0.1:${P}"
+                echo "Detected live HTTP service at $RESOLVED_URL (HTTP $CODE)"
+                break 2
+              fi
+            done
             sleep 2
           done
-          echo "target_url=http://127.0.0.1:${TARGET_PORT}" >> $GITHUB_OUTPUT
+
+          if [ -z "$RESOLVED_URL" ]; then
+            FIRST_PORT=$(echo "$ALL_PORTS" | head -n1)
+            RESOLVED_URL="http://127.0.0.1:${FIRST_PORT:-3000}"
+            echo "Warning: No HTTP response before timeout; falling back to $RESOLVED_URL"
+          fi
+
+          echo "target_url=$RESOLVED_URL" >> $GITHUB_OUTPUT
 
       - name: Run OWASP ZAP Runtime Scan
         if: steps.detect_target.outputs.mode != 'none'
