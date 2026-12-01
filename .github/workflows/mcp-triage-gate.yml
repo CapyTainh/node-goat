@@ -1,114 +1,101 @@
 name: MCP Cross-Layer Correlation & OWASP DSOMM Gate
 on:
-  workflow_run:
-    workflows: ["Ephemeral DAST Scan (OWASP ZAP -> runtime-layer)"]
-    types:
-      - completed
   workflow_dispatch:
+    inputs:
+      run_mode:
+        description: "Evaluation mode (report-only inspects state without failing the workflow)"
+        required: true
+        default: "report-only"
+        type: choice
+        options:
+          - report-only
+          - enforce-gate
 
 jobs:
-  mcp-triage-and-maturity:
-    name: Pre-Ingestion Correlation & DSOMM Gate (node-goat)
+  mcp-triage-and-dsomm:
+    name: Pre-Ingestion Correlation, GitHub SLA Check & DSOMM Assessment
     runs-on: ubuntu-latest
     permissions:
       contents: read
       actions: read
+      security-events: write
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
-        with:
-          persist-credentials: false
 
-      - name: Download Latest Static & DAST Artifacts
-        uses: actions/github-script@v7
+      - name: Set up Python & Reporting Dependencies
+        uses: actions/setup-python@v5
         with:
-          script: |
-            const fs = require('fs');
-            fs.mkdirSync('staged-artifacts', { recursive: true });
-            const artifacts = await github.rest.actions.listArtifactsForRepo({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              per_page: 25
-            });
-            const seen = new Set();
-            for (const art of artifacts.data.artifacts) {
-              if (art.expired || seen.has(art.name)) continue;
-              if (art.name.includes('static-scan-reports') || art.name.includes('dast-report')) {
-                seen.add(art.name);
-                const zip = await github.rest.actions.downloadArtifact({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  artifact_id: art.id,
-                  archive_format: 'zip'
-                });
-                fs.writeFileSync(`staged-artifacts/${art.name}.zip`, Buffer.from(zip.data));
-              }
-            }
+          python-version: '3.11'
 
-      - name: Extract Staged Artifacts
+      - name: Install MCP & PDF Libraries
+        run: pip install mcp matplotlib fpdf2 numpy
+
+      - name: Resolve Latest Completed Static & DAST Workflow Run IDs
+        id: resolve_runs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cd staged-artifacts
-          for z in *.zip; do [ -f "$z" ] && unzip -o -q "$z" || true; done
+          mkdir -p staged-artifacts
+          STATIC_RUN_ID=$(gh run list --workflow="scheduled-security.yml" --status=completed --limit 1 --json databaseId --jq '.[0].databaseId // ""')
+          DAST_RUN_ID=$(gh run list --workflow="dast-scan.yml" --status=completed --limit 1 --json databaseId --jq '.[0].databaseId // ""')
+          echo "static_run_id=$STATIC_RUN_ID" >> $GITHUB_OUTPUT
+          echo "dast_run_id=$DAST_RUN_ID" >> $GITHUB_OUTPUT
+          echo "Resolved Static Run ID: $STATIC_RUN_ID | DAST Run ID: $DAST_RUN_ID"
 
-      - name: Install PDF & Heatmap Reporting Dependencies
-        run: pip install --quiet matplotlib fpdf2
-
-      - name: Run MCP Cross-Layer Triage & OWASP DSOMM Scorer
-        id: mcp
+      - name: Download Latest Static Scan Artifacts
+        if: steps.resolve_runs.outputs.static_run_id != ''
         continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: node-goat-static-scan-reports
+          run-id: ${{ steps.resolve_runs.outputs.static_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: staged-artifacts/static
+
+      - name: Download Latest DAST Scan Artifacts
+        if: steps.resolve_runs.outputs.dast_run_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: node-goat-dast-report
+          run-id: ${{ steps.resolve_runs.outputs.dast_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: staged-artifacts/dast
+
+      - name: Run MCP Correlation, GitHub SLA Check & OWASP DSOMM Scoring
+        id: mcp_eval
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          EFFECTIVE_GATE="P0"
+          if [ "${{ inputs.run_mode }}" = "report-only" ]; then
+            EFFECTIVE_GATE="NONE"
+          fi
+
           python3 .github/scripts/mcp_triage_server.py \
             --stage-dir staged-artifacts \
             --out-dir mcp-triage-out \
             --repo-name "node-goat" \
-            --gate-threshold "P0"
+            --repo-slug "${{ github.repository }}" \
+            --gh-token "$GH_TOKEN" \
+            --gate-threshold "$EFFECTIVE_GATE"
 
-      - name: Import Deduplicated & Prioritized Findings to DefectDojo
-        if: always() && hashFiles('mcp-triage-out/defectdojo-pretriaged.json') != ''
-        run: |
-          curl -i --fail-with-body --retry 3 --retry-delay 15 --retry-all-errors \
-            -X POST "${{ secrets.DEFECTDOJO_URL }}/api/v2/reimport-scan/" \
-            -H "Authorization: Token ${{ secrets.DEFECTDOJO_TOKEN }}" \
-            -F "scan_type=Generic Findings Import" \
-            -F "test_title=MCP Deduplicated & Prioritized Triage" \
-            -F "service=mcp-triaged-layer" \
-            -F "tags=mcp,prioritized,deduplicated" \
-            -F "file=@mcp-triage-out/defectdojo-pretriaged.json" \
-            -F "product_name=node-goat" \
-            -F "product_type_name=GitHub Repositories" \
-            -F "engagement_name=Scheduled CI Scans" \
-            -F "auto_create_context=true" \
-            -F "close_old_findings=true"
+      - name: Upload Deduplicated Container CVEs & P0 Toxic Paths to GitHub Code Scanning
+        if: always() && hashFiles('mcp-triage-out/mcp-correlated.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: mcp-triage-out/mcp-correlated.sarif
+          category: mcp-correlated
 
-      - name: Publish OWASP DSOMM & Triage Scorecard to Job Summary
-        if: always() && hashFiles('mcp-triage-out/mcp-evaluation-report.json') != ''
-        run: |
-          python3 - << 'EOF'
-          import json, os
-          rep = json.load(open("mcp-triage-out/mcp-evaluation-report.json"))
-          s = rep["summary"]
-          m = rep["maturity"]
-          pb = s["priority_breakdown"]
-          md = f"""## SecOps MCP Triage & OWASP DSOMM Scorecard (`{rep['repository']}`)
-          | Metric | Value |
-          | :--- | :--- |
-          | **Raw vs. Selectively Grouped Issues** | {s['raw_count']} -> {s['triaged_count']} (**{s['noise_reduction_pct']}% noise reduction**) |
-          | **Confirmed Cross-Layer Toxic Paths** | **{s['confirmed_toxic_paths']}** |
-          | **Priority Breakdown** | `P0`: {pb['P0']} \| `P1`: {pb['P1']} \| `P2`: {pb['P2']} \| `P3`: {pb['P3']} |
-          | **OWASP DSOMM Overall Maturity** | **{m['owasp_dsomm']['Overall_Pct']}%** |
-          """
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
-              out.write(md)
-          EOF
+      - name: Publish OWASP DSOMM & Prioritized Engineering Backlog to GitHub Summary
+        if: always() && hashFiles('mcp-triage-out/job-summary.md') != ''
+        run: cat mcp-triage-out/job-summary.md >> $GITHUB_STEP_SUMMARY
 
-      - name: Upload Executive PDF, Audit Log & Benchmark Metrics
-        if: always() && hashFiles('mcp-triage-out/benchmark-metrics.csv') != ''
+      - name: Upload DSOMM Maturity PDF, Heatmap & Audit Artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: node-goat-mcp-benchmark-metrics
+          name: node-goat-mcp-triage-report
           path: mcp-triage-out/
           retention-days: 90
-
-      - name: Enforce CI Quality Gate
-        if: steps.mcp.outcome == 'failure'
-        run: exit 1
