@@ -1,13 +1,13 @@
-name: MCP Cross-Layer Correlation & OWASP DSOMM Gate
+name: "Stage 3: MCP Cross-Layer Correlation, Triage & DSOMM"
 on:
   workflow_run:
     workflows:
-      - "Ephemeral DAST Scan (OWASP ZAP -> runtime-layer)"
+      - "Stage 2: Ephemeral Runtime DAST Scan (OWASP ZAP)"
     types: [completed]
   workflow_dispatch:
     inputs:
       run_mode:
-        description: "engineer-triage (prioritized backlog) | dsomm-audit (8-domain PDF) | enforce-gate (fail on P0)"
+        description: "engineer-triage (prioritized backlog) | dsomm-audit (8-domain PDF + trend) | enforce-gate (fail on P0)"
         required: true
         default: "dsomm-audit"
         type: choice
@@ -18,7 +18,7 @@ on:
 
 jobs:
   mcp-triage-and-dsomm:
-    name: MCP Correlation, False-Positive Triage & OWASP DSOMM
+    name: MCP Correlation, EPSS/KEV Triage & OWASP DSOMM
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -36,17 +36,19 @@ jobs:
       - name: Install MCP & PDF Libraries
         run: pip install mcp matplotlib fpdf2 numpy
 
-      - name: Resolve Latest Completed Static & DAST Workflow Run IDs
+      - name: Resolve Latest Completed Static, DAST & DSOMM History Run IDs
         id: resolve_runs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          mkdir -p staged-artifacts
+          mkdir -p staged-artifacts dsomm-history
           STATIC_RUN_ID=$(gh run list --workflow="scheduled-security.yml" --status=completed --limit 1 --json databaseId --jq '.[0].databaseId // ""')
           DAST_RUN_ID=$(gh run list --workflow="dast-scan.yml" --status=completed --limit 1 --json databaseId --jq '.[0].databaseId // ""')
+          HIST_RUN_ID=$(gh run list --workflow="mcp-triage-gate.yml" --status=completed --limit 1 --json databaseId --jq '.[0].databaseId // ""')
           echo "static_run_id=$STATIC_RUN_ID" >> $GITHUB_OUTPUT
           echo "dast_run_id=$DAST_RUN_ID" >> $GITHUB_OUTPUT
-          echo "Resolved Static Run ID: $STATIC_RUN_ID | DAST Run ID: $DAST_RUN_ID"
+          echo "hist_run_id=$HIST_RUN_ID" >> $GITHUB_OUTPUT
+          echo "Resolved Static: $STATIC_RUN_ID | DAST: $DAST_RUN_ID | History: $HIST_RUN_ID"
 
       - name: Download Latest Static Scan Artifacts
         if: steps.resolve_runs.outputs.static_run_id != ''
@@ -68,7 +70,17 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: staged-artifacts/dast
 
-      - name: Run MCP Correlation, Triage & OWASP DSOMM Engine
+      - name: Download Previous DSOMM Trend History
+        if: steps.resolve_runs.outputs.hist_run_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: node-goat-dsomm-history
+          run-id: ${{ steps.resolve_runs.outputs.hist_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: dsomm-history
+
+      - name: Run MCP Correlation, EPSS/KEV Triage & OWASP DSOMM Engine
         id: mcp_eval
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -84,12 +96,15 @@ jobs:
 
           python3 .github/scripts/mcp_triage_server.py \
             --stage-dir staged-artifacts \
+            --repo-dir . \
+            --history-dir dsomm-history \
             --out-dir mcp-triage-out \
             --repo-name "node-goat" \
             --repo-slug "${{ github.repository }}" \
             --gh-token "$GH_TOKEN" \
             --mode "$MODE" \
-            --gate-threshold "$EFFECTIVE_GATE"
+            --gate-threshold "$EFFECTIVE_GATE" \
+            --prune-retired-tools
 
       - name: Upload Consolidated Container Image Alert & P0 Toxic Paths to GitHub Code Scanning
         if: always() && hashFiles('mcp-triage-out/mcp-correlated.sarif') != ''
@@ -108,4 +123,12 @@ jobs:
         with:
           name: node-goat-mcp-triage-report
           path: mcp-triage-out/
+          retention-days: 90
+
+      - name: Persist Updated DSOMM Trend History
+        if: always() && hashFiles('dsomm-history/dsomm-history.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: node-goat-dsomm-history
+          path: dsomm-history/dsomm-history.json
           retention-days: 90
