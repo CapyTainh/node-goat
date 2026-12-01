@@ -1,4 +1,4 @@
-name: Scheduled Security Scan (SAST, Trivy, Checkov & Scorecard)
+name: "Stage 1: Static, SCA, Container & Supply Chain Scan"
 on:
   pull_request:
   schedule:
@@ -35,7 +35,7 @@ jobs:
           upload: true
           output: sarif-results
 
-      # --- 2. Trivy Filesystem (Inline Dependency Tree in GitHub Security + Audit CycloneDX SBOM) ---
+      # --- 2. Trivy Filesystem (Clean Multi-Line Dependency Tree in GitHub Security + CycloneDX SBOM) ---
       - name: Trivy Filesystem Scan (SARIF for GitHub)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
@@ -60,11 +60,23 @@ jobs:
         if: always() && hashFiles('trivy-fs.sarif') != '' && hashFiles('trivy-results.json') != ''
         run: |
           python3 - << 'EOF'
-          import json, re
+          import json, os, re
           from collections import deque
 
+          NL = chr(10)
           trivy_data = json.load(open("trivy-results.json", encoding="utf-8"))
           sarif = json.load(open("trivy-fs.sarif", encoding="utf-8"))
+
+          declared_direct = set()
+          for manifest in ("package.json", "composer.json"):
+              if os.path.isfile(manifest):
+                  try:
+                      mdata = json.load(open(manifest, encoding="utf-8"))
+                      for sec in ("dependencies", "devDependencies", "require", "require-dev"):
+                          if isinstance(mdata.get(sec), dict):
+                              declared_direct.update(mdata[sec].keys())
+                  except Exception:
+                      pass
 
           vuln_dep_info = {}
 
@@ -86,7 +98,7 @@ jobs:
                       id_to_label[pid] = label
                       id_to_keys[pid] = [k for k in (pid, label, name) if k]
                       adj[pid] = list(p.get("DependsOn") or [])
-                      if rel in ("direct", "root"):
+                      if rel in ("direct", "root") or name in declared_direct:
                           direct_ids.append(pid)
 
               visited = {}
@@ -127,7 +139,14 @@ jobs:
 
                   info = local_lookup.get(pkg_id) or local_lookup.get(pkg_full) or local_lookup.get(pkg)
                   if not info:
-                      if rel_raw == "indirect":
+                      if pkg in declared_direct or rel_raw in ("direct", "root"):
+                          info = {
+                              "dep_type": "Direct Dependency",
+                              "is_direct": True,
+                              "chain": f"{target} -> {pkg_full}",
+                              "top_parent": pkg_full,
+                          }
+                      elif rel_raw == "indirect":
                           info = {
                               "dep_type": "Transitive Dependency",
                               "is_direct": False,
@@ -167,30 +186,40 @@ jobs:
                       parent_note = (
                           f"Upgrade direct dependency {pkg_name}"
                           if info["is_direct"]
-                          else f"Update parent {info['top_parent']} or override {pkg_name}"
+                          else (
+                              f"Update parent {info['top_parent']} or override {pkg_name}"
+                              if info["top_parent"]
+                              else f"Override transitive package {pkg_name} in lockfile"
+                          )
                       )
-                      msg_obj["text"] = (
-                          f"{msg_txt.rstrip()}\\n"
-                          f"Dependency Type: {info['dep_type']}\\n"
-                          f"Dependency Tree: {info['chain']}\\n"
-                          f"Fix Path: {parent_note}"
-                      )
+                      msg_obj["text"] = NL.join([
+                          msg_txt.rstrip(),
+                          f"Dependency Type: {info['dep_type']}",
+                          f"Dependency Tree: {info['chain']}",
+                          f"Fix Path: {parent_note}",
+                      ])
 
                       if rid in rules and rid not in enriched_rules:
                           rule = rules[rid]
                           help_obj = rule.setdefault("help", {})
                           md = help_obj.get("markdown") or ""
                           txt = help_obj.get("text") or ""
-                          tree_md = (
-                              f"\\n\\n### Dependency Tree & Reachability\\n"
-                              f"- **Classification:** `{info['dep_type']}`\\n"
-                              f"- **Dependency Chain:** `{info['chain']}`\\n"
-                              f"- **Remediation Path:** {parent_note}"
-                          )
+                          tree_md = NL.join([
+                              "",
+                              "",
+                              "### Dependency Tree & Reachability",
+                              f"- **Classification:** `{info['dep_type']}`",
+                              f"- **Dependency Chain:** `{info['chain']}`",
+                              f"- **Remediation Path:** {parent_note}",
+                          ])
                           if "Dependency Tree & Reachability" not in md:
                               help_obj["markdown"] = md + tree_md
                           if "Dependency Tree:" not in txt:
-                              help_obj["text"] = f"{txt}\\nDependency Type: {info['dep_type']}\\nDependency Tree: {info['chain']}"
+                              help_obj["text"] = NL.join([
+                                  txt,
+                                  f"Dependency Type: {info['dep_type']}",
+                                  f"Dependency Tree: {info['chain']}",
+                              ])
                           enriched_rules.add(rid)
 
           with open("trivy-fs.sarif", "w", encoding="utf-8") as out_sarif:
@@ -219,7 +248,7 @@ jobs:
           path: 'node-goat-sbom.cdx.json'
           retention-days: 30
 
-      # --- 3. Container Image Scan (JSON staged for MCP deduplication & GitHub SARIF correlation) ---
+      # --- 3. Container Image Scan (JSON staged for MCP consolidation) ---
       - name: Check for Dockerfile
         id: check_docker
         run: |
@@ -270,7 +299,7 @@ jobs:
                   desc = f"{rname} {sdesc}"
                   props = rule.setdefault("properties", {})
 
-                  if "SECRET" in rid or any(k in desc for k in ("private key", "entropy", "secret", "privileged", "host")):
+                  if "SECRET" in rid or any(k in desc for k in ("private key", "entropy", "secret", "privileged", "host", "curl", "pipe")):
                       props["security-severity"] = "9.1"   # Critical
                   elif any(k in desc for k in ("root", "user", "sudo", "add", "write-all")):
                       props["security-severity"] = "7.5"   # High
@@ -300,7 +329,7 @@ jobs:
           results_format: sarif
           publish_results: false
 
-      # --- 6. Stage Raw Reports for MCP Cross-Layer Correlation & DSOMM Assessment ---
+      # --- 6. Stage Raw Reports for Stage 3 MCP Cross-Layer Correlation & DSOMM Assessment ---
       - name: Upload Raw Scanner Reports for MCP Cross-Layer Correlation
         if: always()
         uses: actions/upload-artifact@v4
