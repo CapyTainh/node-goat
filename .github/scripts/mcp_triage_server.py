@@ -269,6 +269,7 @@ def _inspect_repo_and_github_controls(repo_dir: Path | None, repo_slug: str = ""
         info["human_threat_models"] = sorted(tm_files)
 
     if repo_slug and gh_token:
+        # 1. Classic Branch Protection
         try:
             bp = _gh_request_json(
                 f"https://api.github.com/repos/{repo_slug}/branches/{urllib.parse.quote(default_branch)}/protection",
@@ -281,6 +282,26 @@ def _inspect_repo_and_github_controls(repo_dir: Path | None, repo_slug: str = ""
                 info["require_status_checks"] = bool(bp.get("required_status_checks"))
                 allow_force = (bp.get("allow_force_pushes") or {}).get("enabled")
                 info["block_force_pushes"] = (allow_force is False) or (allow_force is None)
+        except Exception:
+            pass
+
+        # 2. Modern GitHub Repository Rulesets fallback
+        try:
+            rules = _gh_request_json(
+                f"https://api.github.com/repos/{repo_slug}/rules/branches/{urllib.parse.quote(default_branch)}",
+                gh_token,
+                timeout=10,
+            )
+            if isinstance(rules, list) and rules:
+                info["branch_protected"] = True
+                for rule in rules:
+                    rtype = rule.get("type") or ""
+                    if rtype == "pull_request":
+                        info["require_pr_reviews"] = True
+                    elif rtype == "required_status_checks":
+                        info["require_status_checks"] = True
+                    elif rtype == "non_fast_forward":
+                        info["block_force_pushes"] = True
         except Exception:
             pass
 
@@ -1929,6 +1950,16 @@ def generate_job_summary_markdown(
                     lines.append(f"| L{act['level']} | {act['activity']} | ✓ | {_md_cell(act['evidence'], 210)} |")
                 else:
                     lines.append(f"| L{act['level']} | {act['activity']} | ✗ | **Needed:** {_md_cell(act['next_step'], 200)} |")
+
+            verified_in_sub = [act for act in sub["activities"] if act["compliant"]]
+            if verified_in_sub:
+                lines.append("<details><summary>One-Click Copy-Paste Evidence Strings for DSOMM UI</summary>")
+                lines.append("")
+                lines.append("```text")
+                for act in verified_in_sub:
+                    lines.append(f"[L{act['level']} - {act['activity']}] {act['evidence']}")
+                lines.append("```")
+                lines.append("</details>")
             lines.append("")
 
         lines.extend([
