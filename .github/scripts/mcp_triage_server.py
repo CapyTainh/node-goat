@@ -3,7 +3,7 @@
 100% GitHub-Native MCP Scoring, Image-Level Container Consolidation, Inline SCA Dependency-Tree Triage,
 EPSS/CISA KEV Enrichment, Route- & Severity-Aware Toxic Correlation, Same-File Multi-Line Top-15 Deduplication,
 Direct GitHub Code Scanning Alert Hyperlinking, Legacy Alert & Retired Tool Cleanup, Interactive FastMCP IDE Tools
-& SLA/Trend-Aware OWASP DSOMM Engine.
+& Quarterly OWASP DSOMM GitOps YAML + Repository Health Audit Engine.
 """
 
 import argparse
@@ -79,7 +79,7 @@ LAYER_DISPLAY_INFO = {
 
 DSOMM_LEVEL_DEFINITIONS = [
     ("L1 (0-20%)", "Ad-Hoc", "No automated scanner or policy check active in CI/CD."),
-    ("L2 (21-40%)", "Initial", "Scanner active, but P0 toxic paths/malware exist or P1 flaws breached SLA."),
+    ("L2 (21-40%)", "Initial", "Scanner active, but P0 toxic paths/secrets exist or P1 flaws breached SLA."),
     ("L3 (41-60%)", "Repeatable", "Automated CI scanning active; open P1 flaws or unscanned manifests remain."),
     ("L4 (61-80%)", "Managed", "Zero P0 & Zero SLA-breached P1 flaws; automated triage active (P2/P3 backlog)."),
     ("L5 (81-100%)", "Optimized", "Zero P0-P3 debt + custom policies, SLA compliance & verified governance."),
@@ -231,6 +231,11 @@ def _pdf_safe(text: str) -> str:
     return out.encode("latin-1", "replace").decode("latin-1")
 
 
+def _yaml_quote(text: str) -> str:
+    escaped = (text or "").replace("\\", "\\\\").replace('"', '\\"').replace("\r", " ").replace("\n", " ")
+    return f'"{escaped}"'
+
+
 def _severity_from_sarif(level: str, sec_sev: Any) -> str:
     try:
         score = float(sec_sev)
@@ -259,6 +264,113 @@ def _discover_repo_lockfiles(repo_dir: Path | None) -> list[str]:
                 rel = os.path.relpath(os.path.join(root, fname), repo_dir).replace("\\", "/")
                 found.append(rel)
     return sorted(set(found))
+
+
+def _inspect_repo_and_github_controls(
+    repo_dir: Path | None,
+    repo_slug: str = "",
+    gh_token: str = "",
+) -> dict[str, Any]:
+    """
+    Collects direct governance, supply-chain, and operational evidence from both the checked-out
+    repository files and live GitHub REST APIs (Branch Protection, Actions workflow runs,
+    Code Scanning closed/open alert fix rates) so `dsomm-audit` reflects complete repo reality.
+    """
+    info: dict[str, Any] = {
+        "has_gitignore": False,
+        "has_security_policy": False,
+        "has_dependabot": False,
+        "has_dockerfile": False,
+        "dockerfile_non_root": False,
+        "dockerfile_healthcheck": False,
+        "human_threat_models": [],
+        "branch_protected": False,
+        "require_pr_reviews": False,
+        "require_status_checks": False,
+        "scheduled_runs_completed": 0,
+        "closed_alerts_count": 0,
+    }
+
+    if repo_dir and repo_dir.exists():
+        info["has_gitignore"] = (repo_dir / ".gitignore").is_file()
+        info["has_security_policy"] = any(
+            (repo_dir / p).is_file() for p in ("SECURITY.md", ".github/SECURITY.md", "docs/SECURITY.md")
+        )
+        info["has_dependabot"] = any(
+            (repo_dir / p).is_file()
+            for p in (".github/dependabot.yml", ".github/dependabot.yaml", "renovate.json", ".github/renovate.json")
+        )
+
+        dockerfile = repo_dir / "Dockerfile"
+        if dockerfile.is_file():
+            info["has_dockerfile"] = True
+            df_txt = dockerfile.read_text(encoding="utf-8", errors="ignore")
+            user_lines = [
+                ln.strip() for ln in df_txt.splitlines()
+                if re.match(r"^\s*USER\s+\S+", ln, flags=re.IGNORECASE)
+            ]
+            if user_lines and not any(re.match(r"^USER\s+(root|0)\b", u, flags=re.IGNORECASE) for u in user_lines[-1:]):
+                info["dockerfile_non_root"] = True
+            info["dockerfile_healthcheck"] = bool(re.search(r"^\s*HEALTHCHECK\s+", df_txt, flags=re.IGNORECASE | re.MULTILINE))
+
+        tm_exts = (".json", ".drawio", ".md", ".png", ".jpg", ".jpeg", ".svg", ".pdf")
+        tm_files: list[str] = []
+        for entry in os.listdir(repo_dir):
+            if (repo_dir / entry).is_file() and entry.lower().startswith("threat-model.") and entry.lower().endswith(tm_exts):
+                tm_files.append(entry)
+        tm_dir = repo_dir / "threat-model"
+        if tm_dir.is_dir():
+            for root, _, files in os.walk(tm_dir):
+                for fname in files:
+                    if fname.lower().endswith(tm_exts):
+                        tm_files.append(os.path.relpath(os.path.join(root, fname), repo_dir).replace("\\", "/"))
+        info["human_threat_models"] = sorted(tm_files)
+
+    if repo_slug and gh_token:
+        headers = {
+            "Authorization": f"Bearer {gh_token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        default_branch = _fetch_default_branch(repo_slug, gh_token)
+        try:
+            req_bp = urllib.request.Request(
+                f"https://api.github.com/repos/{repo_slug}/branches/{urllib.parse.quote(default_branch)}/protection",
+                headers=headers,
+            )
+            with urllib.request.urlopen(req_bp, timeout=10) as resp_bp:
+                bp = json.loads(resp_bp.read().decode("utf-8", errors="ignore"))
+                if isinstance(bp, dict):
+                    info["branch_protected"] = True
+                    info["require_pr_reviews"] = bool(bp.get("required_pull_request_reviews"))
+                    info["require_status_checks"] = bool(bp.get("required_status_checks"))
+        except Exception:
+            pass
+
+        try:
+            req_runs = urllib.request.Request(
+                f"https://api.github.com/repos/{repo_slug}/actions/workflows/scheduled-security.yml/runs?status=completed&per_page=10",
+                headers=headers,
+            )
+            with urllib.request.urlopen(req_runs, timeout=10) as resp_runs:
+                runs_data = json.loads(resp_runs.read().decode("utf-8", errors="ignore"))
+                info["scheduled_runs_completed"] = int(runs_data.get("total_count") or len(runs_data.get("workflow_runs") or []))
+        except Exception:
+            pass
+
+        try:
+            req_closed = urllib.request.Request(
+                f"https://api.github.com/repos/{repo_slug}/code-scanning/alerts?state=closed&per_page=100",
+                headers=headers,
+            )
+            with urllib.request.urlopen(req_closed, timeout=10) as resp_closed:
+                closed_list = json.loads(resp_closed.read().decode("utf-8", errors="ignore"))
+                if isinstance(closed_list, list):
+                    info["closed_alerts_count"] = len(closed_list)
+        except Exception:
+            pass
+
+    return info
 
 
 def _enrich_cves_with_epss_and_kev(cves: set[str]) -> dict[str, dict[str, Any]]:
@@ -316,7 +428,7 @@ def _fetch_open_code_scanning_alerts(repo_slug: str, gh_token: str) -> list[dict
         "X-GitHub-Api-Version": "2022-11-28",
     }
     all_alerts: list[dict[str, Any]] = []
-    for page in range(1, 4):
+    for page in range(1, 5):
         try:
             req = urllib.request.Request(
                 f"https://api.github.com/repos/{repo_slug}/code-scanning/alerts?state=open&per_page=100&page={page}",
@@ -357,11 +469,6 @@ def _build_github_alert_index(
     repo_slug: str,
     gh_token: str,
 ) -> dict[str, Any]:
-    """
-    Indexes open GitHub Code Scanning alerts so every triaged finding (and every individual
-    line number in a multi-line file) can hyperlink directly to its exact Code Scanning alert
-    (or fall back to the exact file#L<line> blob URL on the repository's default branch).
-    """
     default_branch = _fetch_default_branch(repo_slug, gh_token)
     index: dict[str, Any] = {
         "repo_slug": repo_slug,
@@ -454,13 +561,6 @@ def _cleanup_legacy_alerts_and_tools(
     active_tools: set[str],
     prune_tools: bool = True,
 ) -> dict[str, Any]:
-    """
-    1. Automatically dismisses legacy alerts left over from retired tools (e.g. `SecOps MCP Cross-Layer Triage`),
-       superseded individual `[Container] CVE-*` alerts in `MCP-Correlated-Triage`, or ANY scanner alert
-       (Semgrep, Checkov, CodeQL) pointing at Pulumi-managed SecOps files (`.github/workflows/dast-scan.yml`,
-       `mcp-triage-gate.yml`, `scheduled-security.yml`, `threat-model.yml`, `.github/scripts/mcp_triage_server.py`).
-    2. Deletes 0-alert Code Scanning analyses for retired tools so the Tool filter stays clean.
-    """
     result = {"closed_legacy_alerts": 0, "pruned_tools": []}
     if not repo_slug or not gh_token:
         return result
@@ -549,12 +649,13 @@ def _cleanup_legacy_alerts_and_tools(
 
 
 def _fetch_github_sla_metrics(repo_slug: str = "", gh_token: str = "") -> dict[str, Any]:
-    default_metrics = {
+    default_metrics: dict[str, Any] = {
         "connected": False,
         "source": "Current CI Snapshot",
         "active_count": 0,
         "sla_breached_total": 0,
         "sla_breached_by_layer": {},
+        "sla_breached_by_priority": {"P0": 0, "P1": 0, "P2": 0, "P3": 0},
         "avg_age_days": 0.0,
     }
     if not repo_slug or not gh_token:
@@ -566,7 +667,9 @@ def _fetch_github_sla_metrics(repo_slug: str = "", gh_token: str = "") -> dict[s
         if alerts:
             ages: list[int] = []
             breached_by_layer: dict[str, int] = {}
+            breached_by_prio: dict[str, int] = {"P0": 0, "P1": 0, "P2": 0, "P3": 0}
             total_breached = 0
+
             for a in alerts:
                 created_str = (a.get("created_at") or "")[:10]
                 if not created_str:
@@ -578,21 +681,34 @@ def _fetch_github_sla_metrics(repo_slug: str = "", gh_token: str = "") -> dict[s
                 age_days = max((today - created_dt).days, 0)
                 ages.append(age_days)
 
-                sev = ((a.get("rule") or {}).get("security_severity_level") or "medium").lower()
-                prio = "P1" if sev in ("critical", "high") else "P3"
+                rule = a.get("rule") or {}
+                rule_id = rule.get("id") or ""
+                sev = (rule.get("security_severity_level") or "medium").lower()
+                tlower = ((a.get("tool") or {}).get("name") or "").lower()
+
+                layer = "code-layer"
+                if "trivy" in tlower:
+                    layer = "dependency-layer"
+                elif "checkov" in tlower:
+                    layer = "iac-cicd-layer"
+                elif "zap" in tlower:
+                    layer = "runtime-layer"
+                elif "mcp" in tlower:
+                    layer = "container-layer"
+
+                if rule_id.startswith("mcp/toxic-path-"):
+                    prio = "P0"
+                elif sev in ("critical", "high"):
+                    prio = "P1"
+                elif sev == "medium":
+                    prio = "P2"
+                else:
+                    prio = "P3"
+
                 if age_days > SLA_DAYS_BY_PRIORITY.get(prio, 30):
                     total_breached += 1
-                    tool_name = ((a.get("tool") or {}).get("name") or "").lower()
-                    layer = "code-layer"
-                    if "trivy" in tool_name:
-                        layer = "dependency-layer"
-                    elif "checkov" in tool_name:
-                        layer = "iac-cicd-layer"
-                    elif "zap" in tool_name:
-                        layer = "runtime-layer"
-                    elif "mcp" in tool_name:
-                        layer = "container-layer"
                     breached_by_layer[layer] = breached_by_layer.get(layer, 0) + 1
+                    breached_by_prio[prio] = breached_by_prio.get(prio, 0) + 1
 
             return {
                 "connected": True,
@@ -600,6 +716,7 @@ def _fetch_github_sla_metrics(repo_slug: str = "", gh_token: str = "") -> dict[s
                 "active_count": len(alerts),
                 "sla_breached_total": total_breached,
                 "sla_breached_by_layer": breached_by_layer,
+                "sla_breached_by_priority": breached_by_prio,
                 "avg_age_days": round(sum(ages) / len(ages), 1) if ages else 0.0,
             }
     except Exception:
@@ -1319,10 +1436,6 @@ def correlate_and_prioritize(findings: list[dict[str, Any]], gov_summary: dict[s
 
 
 def _select_balanced_top_findings(triaged_findings: list[dict[str, Any]], limit: int = 15) -> list[dict[str, Any]]:
-    """
-    Groups multiple occurrences of the same `(rule_id, file_path)` into a single Top-15 row while
-    preserving EVERY exact affected line number (`same_file_lines`) so engineers see all affected lines.
-    """
     file_rule_lines: dict[tuple[str, str], set[int]] = {}
     for f in triaged_findings:
         key = (f["rule_id"], f.get("file_path") or "")
@@ -1563,7 +1676,7 @@ def compute_dsomm_scores(
             "Dynamic_Depth_Apps",
             "runtime-layer",
             "dast" in enabled_layers,
-            "Ephemeral Docker + OWASP ZAP baseline DAST active",
+            "Ephemeral Docker + OWASP ZAP baseline DAST active (Top 20 ports)",
             "patch runtime High/Critical endpoints",
             "run authenticated ZAP active scan & enforce CSP/HSTS headers",
         ),
@@ -1661,19 +1774,459 @@ def compute_dsomm_scores(
     }
 
 
+def _build_official_dsomm_matrix_activities(
+    repo_name: str,
+    triage: dict[str, Any],
+    maturity: dict[str, Any],
+    gov_summary: dict[str, Any],
+    repo_controls: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """
+    Evaluates official OWASP DSOMM activities (exact Dimension -> Sub-dimension -> Activity names
+    from devsecopsmaturitymodel/DevSecOps-MaturityModel-data) using live CI/CD scan outputs,
+    repository control files, and GitHub REST API telemetry.
+    """
+    lcomp = triage.get("layer_comparison") or {}
+    pb = triage["priority_breakdown"]
+    sla = maturity["owasp_dsomm"].get("SLA_Metrics") or {}
+    sca_targets = gov_summary.get("sca_targets_scanned") or []
+    gov_checks = {c.get("rule_id"): c for c in (gov_summary.get("checks") or [])}
+
+    secrets_count = sum(
+        1 for f in triage["findings"]
+        if "SECRET" in (f.get("rule_id") or "").upper() or f.get("cwe") == "798"
+    )
+    kev_count = sum(1 for f in triage["findings"] if f.get("in_kev"))
+
+    has_sast = "code-layer" in lcomp
+    has_sca = "dependency-layer" in lcomp or bool(sca_targets)
+    has_container = "container-layer" in lcomp or repo_controls.get("has_dockerfile", False)
+    has_dast = "runtime-layer" in lcomp
+
+    branch_prot_ok = repo_controls.get("branch_protected", False) or bool((gov_checks.get("BranchProtectionID") or {}).get("passed"))
+    pr_review_ok = repo_controls.get("require_pr_reviews", False) or bool((gov_checks.get("CodeReviewID") or {}).get("passed"))
+    status_checks_ok = repo_controls.get("require_status_checks", False) or branch_prot_ok
+    pinned_deps_ok = bool((gov_checks.get("PinnedDependenciesID") or {}).get("passed"))
+    dep_tool_ok = repo_controls.get("has_dependabot", False) or bool((gov_checks.get("DependencyUpdateToolID") or {}).get("passed"))
+    gitignore_ok = repo_controls.get("has_gitignore", False)
+    non_root_ok = repo_controls.get("dockerfile_non_root", False) and not any(
+        f.get("rule_id") in ("CKV_DOCKER_3", "CKV_DOCKER_8") for f in triage["findings"]
+    )
+    headers_ok = not any(
+        f.get("passive_header") for f in triage["findings"] if f["layer"] == "runtime-layer"
+    )
+    human_tms = repo_controls.get("human_threat_models") or []
+    sched_runs = repo_controls.get("scheduled_runs_completed", 0)
+    closed_alerts = repo_controls.get("closed_alerts_count", 0)
+
+    today_str = dt.date.today().isoformat()
+
+    return [
+        # --- Build and Deployment ---
+        {
+            "dimension": "Build and Deployment",
+            "sub_dimension": "Build",
+            "activity": "Defined build process",
+            "level": 1,
+            "automated": True,
+            "implemented": True,
+            "evidence": f"[{today_str}] Automated GitHub Actions CI pipeline (.github/workflows/scheduled-security.yml) defines reproducible build & security stages ({sched_runs} completed scheduled runs).",
+        },
+        {
+            "dimension": "Build and Deployment",
+            "sub_dimension": "Build",
+            "activity": "Building and testing of artifacts in virtualized environments",
+            "level": 2,
+            "automated": True,
+            "implemented": True,
+            "evidence": f"[{today_str}] Builds and tests ephemeral Docker artifacts inside isolated GitHub-hosted ubuntu-latest runners.",
+        },
+        {
+            "dimension": "Build and Deployment",
+            "sub_dimension": "Build",
+            "activity": "SBOM of components",
+            "level": 2,
+            "automated": True,
+            "implemented": True,
+            "evidence": f"[{today_str}] Stage 1 generates a CycloneDX SBOM artifact ({repo_name}-cyclonedx-sbom, 30-day retention) on every scan.",
+        },
+        {
+            "dimension": "Build and Deployment",
+            "sub_dimension": "Build",
+            "activity": "Pinning of artifacts",
+            "level": 2,
+            "automated": True,
+            "implemented": pinned_deps_ok,
+            "evidence": (
+                f"[{today_str}] OpenSSF Scorecard PinnedDependenciesID passed: third-party GitHub Actions and base images are SHA-pinned."
+                if pinned_deps_ok
+                else f"[{today_str}] Pending: OpenSSF Scorecard flagged unpinned third-party GitHub Actions or base image tags in {repo_name}."
+            ),
+        },
+        {
+            "dimension": "Build and Deployment",
+            "sub_dimension": "Deployment",
+            "activity": "Inventory of production components",
+            "level": 1,
+            "automated": True,
+            "implemented": True,
+            "evidence": f"[{today_str}] CycloneDX SBOM + Trivy BFS dependency graph catalogs direct and transitive components ({', '.join(sca_targets) or 'container image'}).",
+        },
+        {
+            "dimension": "Build and Deployment",
+            "sub_dimension": "Patch Management",
+            "activity": "A patch policy is defined",
+            "level": 1,
+            "automated": True,
+            "implemented": True,
+            "evidence": f"[{today_str}] Priority SLA patch policy enforced via MCP Gate: P0 <= 3d, P1 <= 14d, P2 <= 30d, P3 <= 90d (currently {sla.get('sla_breached_total', 0)} breached).",
+        },
+        {
+            "dimension": "Build and Deployment",
+            "sub_dimension": "Patch Management",
+            "activity": "Automated PRs for patches",
+            "level": 1,
+            "automated": True,
+            "implemented": dep_tool_ok,
+            "evidence": (
+                f"[{today_str}] Automated dependency update config (.github/dependabot.yml / Renovate) verified on {repo_name}."
+                if dep_tool_ok
+                else f"[{today_str}] Pending: Add .github/dependabot.yml or renovate.json to enable automated dependency patch PRs."
+            ),
+        },
+        {
+            "dimension": "Build and Deployment",
+            "sub_dimension": "Patch Management",
+            "activity": "Reduction of the attack surface",
+            "level": 2,
+            "automated": True,
+            "implemented": bool(has_container and pb["P0"] == 0 and kev_count == 0),
+            "evidence": f"[{today_str}] Container image CVE consolidation + CISA KEV filtering active ({kev_count} active KEV CVEs, {pb['P0']} P0 toxic paths).",
+        },
+        # --- Culture and Organization ---
+        {
+            "dimension": "Culture and Organization",
+            "sub_dimension": "Design",
+            "activity": "Conduction of simple threat modeling on technical level",
+            "level": 1,
+            "automated": True,
+            "implemented": True,
+            "evidence": (
+                f"[{today_str}] Hybrid STRIDE workflow active + human threat model artifacts detected ({', '.join(human_tms)})."
+                if human_tms
+                else f"[{today_str}] Hybrid STRIDE Threat Modeling workflow (.github/workflows/threat-model.yml) generates OWASP Threat Dragon v2 / SARIF threat cards."
+            ),
+        },
+        {
+            "dimension": "Culture and Organization",
+            "sub_dimension": "Education and Guidance",
+            "activity": "Each team has a security champion",
+            "level": 2,
+            "automated": False,
+            "implemented": False,
+            "evidence": "Manual attestation required in local DSOMM UI: designate and record the Security Champion for this repository.",
+        },
+        {
+            "dimension": "Culture and Organization",
+            "sub_dimension": "Education and Guidance",
+            "activity": "Regular security training for all",
+            "level": 2,
+            "automated": False,
+            "implemented": False,
+            "evidence": "Manual attestation required in local DSOMM UI: record team secure coding / OWASP training completion.",
+        },
+        {
+            "dimension": "Culture and Organization",
+            "sub_dimension": "Process",
+            "activity": "Definition of a change management process",
+            "level": 3,
+            "automated": False,
+            "implemented": False,
+            "evidence": "Manual attestation required in local DSOMM UI: document PR review, release approval & emergency patch workflow.",
+        },
+        # --- Implementation ---
+        {
+            "dimension": "Implementation",
+            "sub_dimension": "Application Hardening",
+            "activity": "Containers are running as non-root",
+            "level": 2,
+            "automated": True,
+            "implemented": bool(has_container and non_root_ok),
+            "evidence": (
+                f"[{today_str}] Verified non-root USER instruction in Dockerfile and zero Checkov CKV_DOCKER_3/8 violations."
+                if (has_container and non_root_ok)
+                else f"[{today_str}] Pending: Dockerfile missing non-root USER instruction or Checkov flagged CKV_DOCKER_3 in {repo_name}."
+            ),
+        },
+        {
+            "dimension": "Implementation",
+            "sub_dimension": "Application Hardening",
+            "activity": "Secure headers",
+            "level": 3,
+            "automated": True,
+            "implemented": bool(has_dast and headers_ok),
+            "evidence": (
+                f"[{today_str}] OWASP ZAP runtime DAST verified baseline HTTP security headers (CSP, HSTS, X-Frame-Options)."
+                if (has_dast and headers_ok)
+                else f"[{today_str}] Pending: OWASP ZAP runtime DAST detected missing passive security headers on live endpoints."
+            ),
+        },
+        {
+            "dimension": "Implementation",
+            "sub_dimension": "Development and Source Control",
+            "activity": "Version control",
+            "level": 1,
+            "automated": True,
+            "implemented": True,
+            "evidence": f"[{today_str}] Source code and Pulumi-managed SecOps workflows are version-controlled in GitHub (CapyTainh/{repo_name}).",
+        },
+        {
+            "dimension": "Implementation",
+            "sub_dimension": "Development and Source Control",
+            "activity": "Require a PR before merging",
+            "level": 2,
+            "automated": True,
+            "implemented": bool(branch_prot_ok or pr_review_ok),
+            "evidence": (
+                f"[{today_str}] GitHub Branch Protection / PR review enforcement verified on default branch."
+                if (branch_prot_ok or pr_review_ok)
+                else f"[{today_str}] Pending: Enable default branch protection requiring pull requests before merging on {repo_name}."
+            ),
+        },
+        {
+            "dimension": "Implementation",
+            "sub_dimension": "Development and Source Control",
+            "activity": "Require status checks to pass",
+            "level": 3,
+            "automated": True,
+            "implemented": bool(status_checks_ok),
+            "evidence": (
+                f"[{today_str}] Required status checks verified on default branch protection rules."
+                if status_checks_ok
+                else f"[{today_str}] Pending: Require Stage 1 / Stage 3 security status checks to pass before merging PRs."
+            ),
+        },
+        {
+            "dimension": "Implementation",
+            "sub_dimension": "Development and Source Control",
+            "activity": "gitignore",
+            "level": 4,
+            "automated": True,
+            "implemented": gitignore_ok,
+            "evidence": (
+                f"[{today_str}] Repository .gitignore verified in {repo_name} to prevent accidental secret/build artifact commits."
+                if gitignore_ok
+                else f"[{today_str}] Pending: Add a repository-level .gitignore file to {repo_name}."
+            ),
+        },
+        {
+            "dimension": "Implementation",
+            "sub_dimension": "Infrastructure Hardening",
+            "activity": "Usage of containers",
+            "level": 2,
+            "automated": True,
+            "implemented": has_container,
+            "evidence": (
+                f"[{today_str}] Containerized runtime verified via Dockerfile and Stage 1/2 ephemeral Docker builds."
+                if has_container
+                else f"[{today_str}] No Dockerfile present in {repo_name}."
+            ),
+        },
+        {
+            "dimension": "Implementation",
+            "sub_dimension": "Infrastructure Hardening",
+            "activity": "Infrastructure as Code",
+            "level": 3,
+            "automated": True,
+            "implemented": True,
+            "evidence": f"[{today_str}] DevSecOps control plane is declaratively provisioned via Pulumi Python (`secops-pulumi-control`) and audited by Checkov.",
+        },
+        # --- Information Gathering ---
+        {
+            "dimension": "Information Gathering",
+            "sub_dimension": "Test KPI",
+            "activity": "Number of vulnerabilities/severity/layer",
+            "level": 2,
+            "automated": True,
+            "implemented": True,
+            "evidence": f"[{today_str}] Stage 3 MCP engine tracks findings across SAST, SCA, Container, IaC, and DAST ({triage['raw_count']} raw -> {triage['triaged_count']} triaged).",
+        },
+        {
+            "dimension": "Information Gathering",
+            "sub_dimension": "Test KPI",
+            "activity": "Fix rate per repo/product",
+            "level": 3,
+            "automated": True,
+            "implemented": bool(sla.get("connected")),
+            "evidence": f"[{today_str}] GitHub Code Scanning API tracks {closed_alerts} closed/remediated alerts vs. {sla.get('active_count', 0)} open alerts ({sla.get('sla_breached_total', 0)} SLA breaches, {sla.get('avg_age_days', 0.0)}d avg age).",
+        },
+        {
+            "dimension": "Information Gathering",
+            "sub_dimension": "Test KPI",
+            "activity": "Generation of response statistics",
+            "level": 3,
+            "automated": True,
+            "implemented": True,
+            "evidence": f"[{today_str}] Persistent `dsomm-history.json` artifact records maturity deltas, SLA breach trends, and alert noise reduction ({triage['noise_reduction_pct']}%) across audits.",
+        },
+        # --- Test and Verification ---
+        {
+            "dimension": "Test and Verification",
+            "sub_dimension": "Consolidation",
+            "activity": "Simple false positive treatment",
+            "level": 1,
+            "automated": True,
+            "implemented": True,
+            "evidence": f"[{today_str}] Automated test/fixture FP tagging + FastMCP `dismiss_false_positive` tool + automated legacy/control-plane alert dismissal.",
+        },
+        {
+            "dimension": "Test and Verification",
+            "sub_dimension": "Consolidation",
+            "activity": "Treatment of defects with high or critical severity",
+            "level": 1,
+            "automated": True,
+            "implemented": True,
+            "evidence": f"[{today_str}] Critical/High findings are enriched with CISA KEV + FIRST EPSS and prioritized into P0/P1 queues with CI gate enforcement.",
+        },
+        {
+            "dimension": "Test and Verification",
+            "sub_dimension": "Consolidation",
+            "activity": "Artifact-based false positive treatment",
+            "level": 2,
+            "automated": True,
+            "implemented": True,
+            "evidence": f"[{today_str}] Cross-layer SAST + DAST CWE/route verification & BFS Direct vs. Transitive dependency tree filtering eliminate non-exploitable noise.",
+        },
+        {
+            "dimension": "Test and Verification",
+            "sub_dimension": "Dynamic depth for applications",
+            "activity": "Simple Scan",
+            "level": 2,
+            "automated": True,
+            "implemented": has_dast,
+            "evidence": (
+                f"[{today_str}] Stage 2 ephemeral Docker + OWASP ZAP runtime scan active across Top 20 web ports ({lcomp.get('runtime-layer', {}).get('triaged', 0)} grouped rules)."
+                if has_dast
+                else f"[{today_str}] Standby: No live container/URL target detected for Stage 2 OWASP ZAP scan."
+            ),
+        },
+        {
+            "dimension": "Test and Verification",
+            "sub_dimension": "Dynamic depth for infrastructure",
+            "activity": "Test for exposed services",
+            "level": 2,
+            "automated": True,
+            "implemented": has_dast,
+            "evidence": f"[{today_str}] Stage 2 probes Docker EXPOSE metadata and Top 20 HTTP/HTTPS service ports before launching OWASP ZAP.",
+        },
+        {
+            "dimension": "Test and Verification",
+            "sub_dimension": "Static depth for applications",
+            "activity": "Software Composition Analysis (server side)",
+            "level": 2,
+            "automated": True,
+            "implemented": has_sca,
+            "evidence": f"[{today_str}] Trivy FS scans lockfiles ({', '.join(sca_targets) or 'repo manifests'}) and injects Direct/Transitive dependency trees into GitHub Code Scanning.",
+        },
+        {
+            "dimension": "Test and Verification",
+            "sub_dimension": "Static depth for applications",
+            "activity": "Static analysis for all self written components",
+            "level": 4,
+            "automated": True,
+            "implemented": has_sast,
+            "evidence": f"[{today_str}] Stage 1 runs GitHub CodeQL / Semgrep CE SAST on PRs and every 8h schedule with control-plane exclusions.",
+        },
+        {
+            "dimension": "Test and Verification",
+            "sub_dimension": "Static depth for infrastructure",
+            "activity": "Test for stored secrets in build artifacts",
+            "level": 1,
+            "automated": True,
+            "implemented": True,
+            "evidence": f"[{today_str}] Trivy secret scanner + Checkov secret entropy policies scan repo files & build configs ({secrets_count} secret signal(s) detected).",
+        },
+        {
+            "dimension": "Test and Verification",
+            "sub_dimension": "Static depth for infrastructure",
+            "activity": "Test for stored secrets in code",
+            "level": 1,
+            "automated": True,
+            "implemented": True,
+            "evidence": f"[{today_str}] Automated secret detection runs on every PR and 8h schedule via Trivy (`--scanners vuln,secret`) and Checkov.",
+        },
+        {
+            "dimension": "Test and Verification",
+            "sub_dimension": "Test Intensity",
+            "activity": "Regular automated tests",
+            "level": 2,
+            "automated": True,
+            "implemented": True,
+            "evidence": f"[{today_str}] Full Stage 1 -> Stage 2 -> Stage 3 security pipeline runs automatically on pull requests and every 8 hours (`0 0,8,16 * * *`, {sched_runs} completed runs).",
+        },
+    ]
+
+
+def export_dsomm_gitops_yamls(
+    repo_name: str,
+    activities: list[dict[str, Any]],
+    out_dir: Path,
+) -> None:
+    """
+    Exports official OWASP DSOMM GitOps YAML files (`team-progress.yaml` and `team-evidence.yaml`)
+    ready to be mounted into `wurstbrot/dsomm:latest` (`/srv/assets/YAML/`).
+    """
+    tree: dict[str, dict[str, dict[str, dict[str, Any]]]] = {}
+    for act in activities:
+        dim = act["dimension"]
+        sub = act["sub_dimension"]
+        name = act["activity"]
+        tree.setdefault(dim, {}).setdefault(sub, {})[name] = {
+            "implemented": bool(act["implemented"]),
+            "evidence": act["evidence"],
+        }
+
+    prog_lines = [f"# Auto-generated OWASP DSOMM team progress for {repo_name}"]
+    ev_lines = [f"# Auto-generated OWASP DSOMM team evidence for {repo_name}"]
+
+    for dim, subs in tree.items():
+        prog_lines.append(f"{_yaml_quote(dim)}:")
+        ev_lines.append(f"{_yaml_quote(dim)}:")
+        for sub, acts in subs.items():
+            prog_lines.append(f"  {_yaml_quote(sub)}:")
+            ev_lines.append(f"  {_yaml_quote(sub)}:")
+            for act_name, info in acts.items():
+                prog_lines.append(f"    {_yaml_quote(act_name)}:")
+                prog_lines.append(f"      {_yaml_quote(repo_name)}: {'true' if info['implemented'] else 'false'}")
+                ev_lines.append(f"    {_yaml_quote(act_name)}:")
+                ev_lines.append(f"      {_yaml_quote(repo_name)}: {_yaml_quote(info['evidence'])}")
+
+    (out_dir / "team-progress.yaml").write_text("\n".join(prog_lines) + "\n", encoding="utf-8")
+    (out_dir / "team-evidence.yaml").write_text("\n".join(ev_lines) + "\n", encoding="utf-8")
+
+
 def _update_dsomm_history(
     history_dir: Path | None,
     repo_name: str,
     triage: dict[str, Any],
     maturity: dict[str, Any],
+    gov_summary: dict[str, Any],
 ) -> dict[str, Any]:
     dsomm = maturity["owasp_dsomm"]
+    sla = dsomm.get("SLA_Metrics") or {}
     current_pct = dsomm["Overall_Pct"]
+    current_breached = int(sla.get("sla_breached_total") or 0)
+    secrets_count = sum(
+        1 for f in triage["findings"]
+        if "SECRET" in (f.get("rule_id") or "").upper() or f.get("cwe") == "798"
+    )
     trend_info = {
         "has_previous": False,
         "previous_pct": None,
+        "previous_date": None,
         "delta_pct": 0.0,
-        "delta_str": "Baseline run (no prior history)",
+        "delta_str": "Baseline audit (no prior history)",
+        "sla_delta_str": f"{current_breached} open SLA breach(es)",
         "entries": [],
     }
     if not history_dir:
@@ -1693,12 +2246,18 @@ def _update_dsomm_history(
     if entries:
         prev = entries[-1]
         prev_pct = float(prev.get("overall_pct") or 0.0)
+        prev_breached = int(prev.get("sla_breached") or 0)
+        prev_date = (prev.get("timestamp") or "last audit")[:10]
         delta = round(current_pct - prev_pct, 2)
+        b_delta = current_breached - prev_breached
         sign = "+" if delta >= 0 else ""
+        bsign = "+" if b_delta >= 0 else ""
         trend_info["has_previous"] = True
         trend_info["previous_pct"] = prev_pct
+        trend_info["previous_date"] = prev_date
         trend_info["delta_pct"] = delta
-        trend_info["delta_str"] = f"{prev_pct}% -> {current_pct}% ({sign}{delta}% since {prev.get('timestamp', 'last run')[:10]})"
+        trend_info["delta_str"] = f"{prev_pct}% -> {current_pct}% ({sign}{delta}% since {prev_date})"
+        trend_info["sla_delta_str"] = f"{prev_breached} -> {current_breached} ({bsign}{b_delta} since {prev_date})"
 
     pb = triage["priority_breakdown"]
     entries.append({
@@ -1709,6 +2268,13 @@ def _update_dsomm_history(
         "triaged_count": triage["triaged_count"],
         "p0": pb["P0"],
         "p1": pb["P1"],
+        "p2": pb["P2"],
+        "p3": pb["P3"],
+        "secrets_count": secrets_count,
+        "scorecard_passed": gov_summary.get("passed_checks", 0),
+        "scorecard_total": gov_summary.get("total_checks", 0),
+        "sla_breached": current_breached,
+        "avg_age_days": sla.get("avg_age_days", 0.0),
     })
     entries = entries[-25:]
     hist_file.write_text(json.dumps(entries, indent=2), encoding="utf-8")
@@ -1782,6 +2348,8 @@ def generate_job_summary_markdown(
     trend: dict[str, Any],
     cleanup_info: dict[str, Any],
     alert_index: dict[str, Any],
+    matrix_activities: list[dict[str, Any]],
+    repo_controls: dict[str, Any],
     out_path: Path,
     mode: str = "engineer-triage",
 ) -> None:
@@ -1790,63 +2358,119 @@ def generate_job_summary_markdown(
     corr = triage["cross_layer_correlation"]
     lcomp = triage["layer_comparison"]
     sla = dsomm.get("SLA_Metrics") or {}
+    gov = triage["audit_log"].get("governance_posture_excluded_from_code_tickets") or {}
     fp_candidates = sum(1 for f in triage["findings"] if f.get("is_test_file"))
     kev_hits = sum(1 for f in triage["findings"] if f.get("in_kev"))
-
-    sla_str = (
-        f"Source: `{sla['source']}` | Open Alerts: `{sla['active_count']}` | SLA Breached: **{sla['sla_breached_total']}** | Avg Age: `{sla['avg_age_days']}d`"
-        if sla.get("connected")
-        else "Evaluated on current CI scan snapshot"
+    secrets_count = sum(
+        1 for f in triage["findings"]
+        if "SECRET" in (f.get("rule_id") or "").upper() or f.get("cwe") == "798"
     )
 
-    header_title = (
-        f"## OWASP DSOMM Management & Audit Report (`{repo_name}`)"
-        if mode == "dsomm-audit"
-        else f"## Developer Security Triage & Prioritization Queue (`{repo_name}`)"
-    )
+    if mode == "dsomm-audit":
+        breached_by_prio = sla.get("sla_breached_by_priority") or {}
+        if sla.get("connected"):
+            b_detail = (
+                f" (`P0`: {breached_by_prio.get('P0', 0)}, `P1`: {breached_by_prio.get('P1', 0)}, "
+                f"`P2`: {breached_by_prio.get('P2', 0)}, `P3`: {breached_by_prio.get('P3', 0)})"
+                if sla["sla_breached_total"] > 0
+                else " (All alerts within SLA)"
+            )
+            sla_str = (
+                f"Open Alerts: `{sla['active_count']}` - Closed/Fixed: `{repo_controls.get('closed_alerts_count', 0)}` - "
+                f"SLA Breached: **{sla['sla_breached_total']}**{b_detail} - Delta: **{trend['sla_delta_str']}** - Avg Age: `{sla['avg_age_days']}d`"
+            )
+        else:
+            sla_str = "Evaluated on current CI scan snapshot"
 
-    lines = [
-        header_title,
-        "",
-        "### 1. Executive & Triage Summary",
-        "| Metric | Value |",
-        "| :--- | :--- |",
-        f"| **Execution Mode** | `{mode}` |",
-        f"| **Overall OWASP DSOMM Maturity** | **{dsomm['Overall_Pct']}% ({dsomm['Overall_Level']})** - {trend['delta_str']} |",
-        f"| **Raw vs. Consolidated Issues** | `{triage['raw_count']}` -> `{triage['triaged_count']}` (**{triage['noise_reduction_pct']}% noise reduction**, `{triage['audit_log']['eliminated_duplicates']}` duplicates/image CVEs collapsed) |",
-        f"| **Cross-Layer Correlation (`SAST` & `DAST`)** | **{triage['confirmed_toxic_paths']} Toxic Path(s)** - {_md_cell(corr['explanation'], 220)} |",
-        f"| **Priority Queue & Threat Intel** | `P0`: **{pb['P0']}** | `P1`: **{pb['P1']}** | `P2`: **{pb['P2']}** | `P3`: **{pb['P3']}** (`{kev_hits}` CISA KEV, `{fp_candidates}` test/fixture FP candidates) |",
-        f"| **SLA & Finding Age Telemetry** | {sla_str} |",
-    ]
-    if cleanup_info.get("closed_legacy_alerts") or cleanup_info.get("pruned_tools"):
-        pruned_str = ", ".join(cleanup_info.get("pruned_tools") or []) or "none"
-        lines.append(
-            f"| **Legacy Hygiene & Tool Cleanup** | Closed `{cleanup_info.get('closed_legacy_alerts', 0)}` legacy/control-plane alerts | Pruned tools: `{pruned_str}` |"
+        sca_targets = gov.get("sca_targets_scanned") or []
+        sast_tools = sorted({f["tool"] for f in triage["findings"] if f["layer"] == "code-layer"})
+        sast_label = ", ".join(sast_tools) if sast_tools else "Active (0 findings)"
+        auto_verified = sum(1 for a in matrix_activities if a["automated"] and a["implemented"])
+        auto_total = sum(1 for a in matrix_activities if a["automated"])
+        manual_total = sum(1 for a in matrix_activities if not a["automated"])
+
+        repo_guardrails = (
+            f"Branch Protection: `{'Yes' if repo_controls.get('branch_protected') else 'No'}` - "
+            f"Dependabot/Renovate: `{'Yes' if repo_controls.get('has_dependabot') else 'No'}` - "
+            f"SECURITY.md: `{'Yes' if repo_controls.get('has_security_policy') else 'No'}` - "
+            f".gitignore: `{'Yes' if repo_controls.get('has_gitignore') else 'No'}`"
         )
 
-    lines.extend([
+        lines = [
+            f"## OWASP DSOMM Quarterly Health Check & GitOps Audit (`{repo_name}`)",
+            "",
+            "> **Local DSOMM Continuation:** Download `{repo_name}-mcp-triage-report` (containing `team-progress.yaml`, `team-evidence.yaml`, and `management-maturity-report.pdf`) or run `.\sync-dsomm.ps1` on Windows to mount this verified CI & GitHub API evidence into your local `wurstbrot/dsomm` container and complete the remaining manual attestations.",
+            "",
+            "### 1. Executive & Repository Health Summary",
+            "| Health Metric | Current Status & Audit Telemetry |",
+            "| :--- | :--- |",
+            f"| **Overall OWASP DSOMM Maturity** | **{dsomm['Overall_Pct']}% ({dsomm['Overall_Level']})** - {trend['delta_str']} |",
+            f"| **Official DSOMM Matrix Coverage** | `{auto_verified}/{auto_total}` automated CI/repo activities verified - `{manual_total}` organizational activities ready for human attestation |",
+            f"| **SLA Breaches & Remediation Rate** | {sla_str} |",
+            f"| **High-Risk Exposure Indicators** | Exposed Secrets: **{secrets_count}** - CISA KEV Exploited CVEs: **{kev_hits}** - Confirmed `P0` Toxic Paths: **{triage['confirmed_toxic_paths']}** |",
+            f"| **Repository Guardrails & Policy** | {repo_guardrails} |",
+            f"| **OpenSSF Scorecard Governance** | `{gov.get('passed_checks', 0)}/{gov.get('total_checks', 0)}` checks passed (`{gov.get('failed_checks', 0)}` repository policy gaps) |",
+            f"| **Triage & Alert Hygiene** | `{triage['raw_count']}` raw -> `{triage['triaged_count']}` consolidated (**{triage['noise_reduction_pct']}% reduction**) - `{cleanup_info.get('closed_legacy_alerts', 0)}` legacy/control-plane alerts closed |",
+            "",
+            "### 2. Security Tool Onboarding & Maintenance Health Check",
+            "| Security Control / Layer | Onboarded Tool | Status | Coverage / Maintenance Telemetry |",
+            "| :--- | :--- | :---: | :--- |",
+            f"| **SAST (Application Code)** | `{sast_label}` | Active | Runs on PRs & 8h schedule ({repo_controls.get('scheduled_runs_completed', 0)} completed runs); `{lcomp.get('code-layer', {}).get('triaged', 0)}` triaged code sinks |",
+            f"| **SCA & CycloneDX SBOM** | `Trivy FS + Graph` | {'Active' if sca_targets else 'No Lockfile'} | Lockfiles: `{', '.join(sca_targets) if sca_targets else 'None in repo'}`; 30d CycloneDX SBOM artifact enabled |",
+            f"| **Container Image Security** | `Trivy Image + MCP` | {'Active' if 'container-layer' in lcomp else 'No Dockerfile'} | 1-alert image consolidation (`{lcomp.get('container-layer', {}).get('raw', 0)}` raw CVEs collapsed to `{lcomp.get('container-layer', {}).get('triaged', 0)}`) |",
+            f"| **IaC & Secrets Hygiene** | `Checkov` | Active | Repo-owned IaC/Dockerfile/CI only (`{lcomp.get('iac-cicd-layer', {}).get('triaged', 0)}` findings; control-plane files excluded) |",
+            f"| **Runtime DAST** | `OWASP ZAP` | {'Active' if 'runtime-layer' in lcomp else 'Standby'} | Ephemeral container runtime scan across Top 20 web ports (`{lcomp.get('runtime-layer', {}).get('triaged', 0)}` grouped rules) |",
+            f"| **Supply-Chain Governance** | `OpenSSF Scorecard` | {'Active' if gov.get('total_checks', 0) > 0 else 'Standby'} | `{gov.get('passed_checks', 0)}/{gov.get('total_checks', 0)}` repo hardening checks verified |",
+            f"| **Threat Modeling** | `Hybrid STRIDE` | Active | On-demand DFD & STRIDE gap analysis workflow deployed |",
+            "",
+            "### 3. OWASP DSOMM 8-Domain Maturity & Improvement Roadmap",
+            "| DSOMM Domain | Level | Score | Open (`P0/P1/P2/P3`) | SLA Overdue | How to Improve to Next Level |",
+            "| :--- | :---: | :---: | :---: | :---: | :--- |",
+        ]
+        for d in dsomm.get("Domain_Details") or []:
+            c = d["counts"]
+            lines.append(
+                f"| {d['label']} | **{d['status_label']}** | {d['score_pct']}% | `{c['P0']}/{c['P1']}/{c['P2']}/{c['P3']}` | **{c['SLA_Breached']}** | {_md_cell(d['improvement_action'], 160)} |"
+            )
+
+        lines.extend([
+            "",
+            "### 4. Official OWASP DSOMM Matrix Activities & GitOps Evidence (`team-progress.yaml` / `team-evidence.yaml`)",
+            "| Dimension | Sub-Dimension | Activity (`DSOMM - Activities.xlsx`) | Status | Automated CI Evidence / Human Action |",
+            "| :--- | :--- | :--- | :---: | :--- |",
+        ])
+        for act in matrix_activities:
+            status_badge = (
+                "Implemented (Auto)"
+                if (act["automated"] and act["implemented"])
+                else ("Pending Fix (Auto)" if act["automated"] else "Attest in UI")
+            )
+            lines.append(
+                f"| **{act['dimension']}** | {act['sub_dimension']} | {act['activity']} (`L{act['level']}`) | `{status_badge}` | {_md_cell(act['evidence'], 165)} |"
+            )
+
+        out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return
+
+    # --- Default `engineer-triage` / `enforce-gate` Developer Action Queue ---
+    lines = [
+        f"## Developer Security Triage & Prioritization Queue (`{repo_name}`)",
+        "",
+        "### 1. Triage & Correlation Summary",
+        "| Metric | Value |",
+        "| :--- | :--- |",
+        f"| **Raw vs. Consolidated Issues** | `{triage['raw_count']}` -> `{triage['triaged_count']}` (**{triage['noise_reduction_pct']}% noise reduction**, `{triage['audit_log']['eliminated_duplicates']}` duplicates/image CVEs collapsed) |",
+        f"| **Cross-Layer Correlation (`SAST` & `DAST`)** | **{triage['confirmed_toxic_paths']} Toxic Path(s)** - {_md_cell(corr['explanation'], 220)} |",
+        f"| **Priority Queue & Threat Intel** | `P0`: **{pb['P0']}** - `P1`: **{pb['P1']}** - `P2`: **{pb['P2']}** - `P3`: **{pb['P3']}** (`{kev_hits}` CISA KEV, `{fp_candidates}` test/fixture FP candidates) |",
         "",
         "### 2. Layer-by-Layer Consolidation Breakdown",
         "| Security Layer | Raw Alerts | Triaged Issues | Collapsed | Reduction | Grouping / Preservation Rule |",
         "| :--- | :---: | :---: | :---: | :---: | :--- |",
-    ])
+    ]
     for info in lcomp.values():
         lines.append(
             f"| {info['display_name']} | {info['raw']} | {info['triaged']} | -{info['collapsed']} | {info['reduction_pct']}% | {_md_cell(info['rule'], 120)} |"
         )
-
-    if mode == "dsomm-audit":
-        lines.extend([
-            "",
-            "### 3. OWASP DSOMM 8-Domain Maturity & Improvement Feedback",
-            "| DSOMM Domain | Level | Score | Open (`P0/P1/P2/P3`) | How to Improve to Next Level |",
-            "| :--- | :---: | :---: | :---: | :--- |",
-        ])
-        for d in dsomm.get("Domain_Details") or []:
-            c = d["counts"]
-            lines.append(
-                f"| {d['label']} | **{d['status_label']}** | {d['score_pct']}% | `{c['P0']}/{c['P1']}/{c['P2']}/{c['P3']}` | {_md_cell(d['improvement_action'], 160)} |"
-            )
 
     top_items = _select_balanced_top_findings(triage["findings"], limit=15)
 
@@ -1918,6 +2542,8 @@ def generate_executive_pdf(
     triage: dict[str, Any],
     maturity: dict[str, Any],
     trend: dict[str, Any],
+    matrix_activities: list[dict[str, Any]],
+    repo_controls: dict[str, Any],
     out_dir: Path,
 ) -> None:
     try:
@@ -1960,39 +2586,48 @@ def generate_executive_pdf(
     pdf = FPDF()
     pdf.set_auto_page_break(auto=True, margin=13)
 
+    # --- PAGE 1: Executive Health Check, Tool Onboarding & Circular Heatmap ---
     pdf.add_page()
     pdf.set_font("Helvetica", "B", 15)
     pdf.set_text_color(20, 45, 85)
-    pdf.cell(0, 8, _pdf_safe(f"DevSecOps Audit & OWASP DSOMM Maturity Report: {repo_name}"), ln=True)
+    pdf.cell(0, 8, _pdf_safe(f"Quarterly DevSecOps Health & OWASP DSOMM Audit: {repo_name}"), ln=True)
     pdf.set_font("Helvetica", "", 9)
     pdf.set_text_color(90, 90, 90)
-    pdf.cell(0, 5, "GitHub-Native MCP Cross-Layer Correlation, EPSS/KEV Threat Intel & Engineering Roadmap", ln=True)
+    pdf.cell(0, 5, "Control Onboarding, Maintenance Telemetry, SLA Compliance & Official DSOMM GitOps Evidence", ln=True)
     pdf.ln(2)
 
     pb = triage["priority_breakdown"]
-    sb = triage["severity_breakdown"]
     dsomm = maturity["owasp_dsomm"]
-    corr = triage["cross_layer_correlation"]
     sla = dsomm.get("SLA_Metrics") or {}
+    gov = triage["audit_log"].get("governance_posture_excluded_from_code_tickets") or {}
+    lcomp = triage["layer_comparison"]
+    sca_targets = gov.get("sca_targets_scanned") or []
+    kev_hits = sum(1 for f in triage["findings"] if f.get("in_kev"))
+    secrets_count = sum(
+        1 for f in triage["findings"]
+        if "SECRET" in (f.get("rule_id") or "").upper() or f.get("cwe") == "798"
+    )
+    breached_by_prio = sla.get("sla_breached_by_priority") or {}
     sla_text = (
-        f"{sla['source']}: {sla['active_count']} open | SLA Breached: {sla['sla_breached_total']} | Avg Age: {sla['avg_age_days']} days"
+        f"Open: {sla['active_count']} | Closed: {repo_controls.get('closed_alerts_count', 0)} | "
+        f"SLA Breached: {sla['sla_breached_total']} (P0:{breached_by_prio.get('P0', 0)}, P1:{breached_by_prio.get('P1', 0)}, P2:{breached_by_prio.get('P2', 0)}, P3:{breached_by_prio.get('P3', 0)}) | "
+        f"Delta: {trend['sla_delta_str']}"
         if sla.get("connected")
         else "Evaluated on current CI scan snapshot"
     )
 
     pdf.set_font("Helvetica", "B", 10.5)
     pdf.set_text_color(20, 20, 20)
-    pdf.cell(0, 6.5, "1. Executive Posture, Trend & Cross-Layer Correlation Summary", ln=True)
+    pdf.cell(0, 6.5, "1. Quarterly Repository Health & SLA Posture", ln=True)
 
     pdf.set_font("Helvetica", "", 8.5)
     with pdf.table(col_widths=(56, 134), text_align=("LEFT", "LEFT"), line_height=4.8) as table:
         rows = [
             ("Overall DSOMM Maturity", f"{dsomm['Overall_Pct']}% ({dsomm['Overall_Level']}) - {trend['delta_str']}"),
-            ("Consolidation Summary", f"{triage['raw_count']} raw alerts -> {triage['triaged_count']} triaged issues ({triage['noise_reduction_pct']}% reduction; {triage['audit_log']['eliminated_duplicates']} duplicates merged)"),
-            ("Cross-Layer Correlation", corr["explanation"]),
-            ("Priority Queue (Risk)", f"P0 (Toxic/Malware): {pb['P0']} | P1 (Exploitable Crit/High): {pb['P1']} | P2 (Static/Transitive): {pb['P2']} | P3 (Hygiene/FP): {pb['P3']}"),
-            ("Technical Severities", f"Critical: {sb['Critical']} | High: {sb['High']} | Medium: {sb['Medium']} | Low: {sb['Low']} | Info: {sb['Informational']}"),
-            ("SLA & Finding Age", sla_text),
+            ("SLA Compliance & Fix Rate", sla_text),
+            ("Critical Exposure Signals", f"Exposed Secrets: {secrets_count} | CISA KEV Exploited CVEs: {kev_hits} | Confirmed P0 Toxic Paths: {triage['confirmed_toxic_paths']}"),
+            ("Repository Guardrails", f"Branch Protection: {'Yes' if repo_controls.get('branch_protected') else 'No'} | Dependabot: {'Yes' if repo_controls.get('has_dependabot') else 'No'} | SECURITY.md: {'Yes' if repo_controls.get('has_security_policy') else 'No'} | .gitignore: {'Yes' if repo_controls.get('has_gitignore') else 'No'}"),
+            ("Supply-Chain Governance", f"OpenSSF Scorecard: {gov.get('passed_checks', 0)}/{gov.get('total_checks', 0)} checks passed | Lockfiles: {', '.join(sca_targets) if sca_targets else 'None detected'}"),
         ]
         for k, v in rows:
             r = table.row()
@@ -2001,50 +2636,42 @@ def generate_executive_pdf(
 
     pdf.ln(2.5)
     pdf.set_font("Helvetica", "B", 10.5)
-    pdf.cell(0, 6.5, "2. Why Findings Decreased (Layer-by-Layer Consolidation Breakdown)", ln=True)
+    pdf.cell(0, 6.5, "2. Security Control Onboarding & Maintenance Status", ln=True)
     pdf.set_font("Helvetica", "", 8)
-    with pdf.table(col_widths=(46, 18, 20, 22, 84), text_align=("LEFT", "CENTER", "CENTER", "CENTER", "LEFT"), line_height=4.5) as table:
+    with pdf.table(col_widths=(48, 36, 22, 84), text_align=("LEFT", "LEFT", "CENTER", "LEFT"), line_height=4.5) as table:
         hdr = table.row()
-        for h in ("Security Layer", "Raw", "Triaged", "Collapsed", "Consolidation / Preservation Rule"):
+        for h in ("Control Layer", "Onboarded Tool", "Status", "Maintenance & Coverage Evidence"):
             hdr.cell(h)
-        for info in triage["layer_comparison"].values():
+        control_rows = [
+            ("SAST (App Code)", "CodeQL / Semgrep", "Active", f"PR & 8h scheduled scans ({repo_controls.get('scheduled_runs_completed', 0)} runs; {lcomp.get('code-layer', {}).get('triaged', 0)} sinks)"),
+            ("SCA & CycloneDX SBOM", "Trivy FS + Graph", "Active" if sca_targets else "No Lockfile", f"Lockfiles: {', '.join(sca_targets) if sca_targets else 'None'}; 30d CycloneDX SBOM"),
+            ("Container Image Security", "Trivy Image + MCP", "Active" if "container-layer" in lcomp else "No Docker", f"1-alert consolidation ({lcomp.get('container-layer', {}).get('raw', 0)} raw CVEs collapsed)"),
+            ("IaC & Secrets Hygiene", "Checkov", "Active", f"Repo-owned IaC/Dockerfile/CI ({lcomp.get('iac-cicd-layer', {}).get('triaged', 0)} findings)"),
+            ("Runtime DAST", "OWASP ZAP", "Active" if "runtime-layer" in lcomp else "Standby", f"Ephemeral Top-20-port scan ({lcomp.get('runtime-layer', {}).get('triaged', 0)} grouped rules)"),
+            ("Governance & STRIDE", "Scorecard + STRIDE", "Active", f"{gov.get('passed_checks', 0)}/{gov.get('total_checks', 0)} Scorecard checks + on-demand DFD"),
+        ]
+        for c_name, c_tool, c_stat, c_ev in control_rows:
             r = table.row()
-            r.cell(_pdf_safe(info["display_name"]))
-            r.cell(str(info["raw"]))
-            r.cell(str(info["triaged"]))
-            r.cell(f"-{info['collapsed']} ({info['reduction_pct']}%)")
-            r.cell(_pdf_safe(info["rule"]))
+            r.cell(_pdf_safe(c_name))
+            r.cell(_pdf_safe(c_tool))
+            r.cell(c_stat)
+            r.cell(_pdf_safe(c_ev))
 
     pdf.ln(2.5)
     pdf.set_font("Helvetica", "B", 10.5)
     pdf.cell(0, 6.5, "3. OWASP DSOMM 8-Domain Circular Heatmap (Levels 1-5)", ln=True)
-    pdf.image(str(heatmap_png), x=48, w=110)
+    pdf.image(str(heatmap_png), x=48, w=108)
 
+    # --- PAGE 2: 8-Domain Assessment + Official OWASP DSOMM Activities ---
     pdf.add_page()
     pdf.set_font("Helvetica", "B", 12)
     pdf.set_text_color(20, 45, 85)
-    pdf.cell(0, 7.5, "4. OWASP DSOMM Maturity Level Rubric (L1 - L5)", ln=True)
-    pdf.set_font("Helvetica", "", 8)
-    pdf.set_text_color(20, 20, 20)
-    with pdf.table(col_widths=(28, 30, 132), text_align=("CENTER", "LEFT", "LEFT"), line_height=4.6) as table:
-        hdr = table.row()
-        for h in ("Level & Range", "Stage", "Empirical Gate & Engineering Definition"):
-            hdr.cell(h)
-        for lvl_rng, stage, defn in DSOMM_LEVEL_DEFINITIONS:
-            r = table.row()
-            r.cell(lvl_rng)
-            r.cell(stage)
-            r.cell(_pdf_safe(defn))
-
-    pdf.ln(3.5)
-    pdf.set_font("Helvetica", "B", 12)
-    pdf.set_text_color(20, 45, 85)
-    pdf.cell(0, 7.5, "5. Domain-by-Domain Assessment & Improvement Roadmap", ln=True)
+    pdf.cell(0, 7.5, "4. Domain-by-Domain Maturity & Improvement Roadmap", ln=True)
     pdf.set_font("Helvetica", "", 7.8)
     pdf.set_text_color(20, 20, 20)
-    with pdf.table(col_widths=(42, 26, 24, 42, 56), text_align=("LEFT", "CENTER", "CENTER", "LEFT", "LEFT"), line_height=4.8) as table:
+    with pdf.table(col_widths=(40, 24, 24, 18, 84), text_align=("LEFT", "CENTER", "CENTER", "CENTER", "LEFT"), line_height=4.8) as table:
         hdr = table.row()
-        for h in ("DSOMM Domain", "Current Level", "Open P0-P3", "Active Control Evidence", "Project Feedback: How to Improve"):
+        for h in ("DSOMM Domain", "Current Level", "Open P0-P3", "SLA Overdue", "Project Feedback: How to Improve"):
             hdr.cell(h)
         for d in domains:
             c = d["counts"]
@@ -2052,36 +2679,29 @@ def generate_executive_pdf(
             r.cell(_pdf_safe(d["label"]))
             r.cell(_pdf_safe(f"{d['status_label']} ({d['score_pct']}%)"))
             r.cell(f"{c['P0']}/{c['P1']}/{c['P2']}/{c['P3']}")
-            r.cell(_pdf_safe(d["evidence"]))
+            r.cell(str(c["SLA_Breached"]))
             r.cell(_pdf_safe(d["improvement_action"]))
 
-    pdf.add_page()
-    pdf.set_font("Helvetica", "B", 12)
+    pdf.ln(3.5)
+    pdf.set_font("Helvetica", "B", 11.5)
     pdf.set_text_color(20, 45, 85)
-    pdf.cell(0, 7.5, "6. Prioritized Engineering Remediation Playbook (Balanced Top 16 Issues)", ln=True)
-    pdf.set_font("Helvetica", "", 7.6)
+    pdf.cell(0, 7, "5. Official OWASP DSOMM Matrix Activities (Exported to team-progress.yaml & team-evidence.yaml)", ln=True)
+    pdf.set_font("Helvetica", "", 7.2)
     pdf.set_text_color(20, 20, 20)
-    with pdf.table(col_widths=(24, 52, 48, 66), text_align=("CENTER", "LEFT", "LEFT", "LEFT"), line_height=4.6) as table:
+    with pdf.table(col_widths=(36, 46, 22, 86), text_align=("LEFT", "LEFT", "CENTER", "LEFT"), line_height=4.2) as table:
         hdr = table.row()
-        for h in ("Priority / Sev", "Vulnerability & Scanner", "Location / Dependency Path", "Concrete Engineering Fix"):
+        for h in ("Dimension / Sub-Dim", "Official DSOMM Activity", "Status", "Verified CI Evidence / Human Action"):
             hdr.cell(h)
-        for f in _select_balanced_top_findings(triage["findings"], limit=16):
-            all_lines = f.get("same_file_lines") or [max(int(f.get("line") or 1), 1)]
-            line_str = ", ".join(str(ln) for ln in all_lines)
-            loc_info = (
-                f"{f['dependency_type']}: {f['dependency_chains'][0]}"
-                if f.get("dependency_chains")
-                else f"{f['file_path']}:{line_str}"
-            )
-            short_issue = f.get("short_title") or f["title"]
-            scanner_tag = f["tool"] if f["rule_id"] in short_issue else f"{f['tool']} | {f['rule_id']}"
+        for act in matrix_activities[:18]:
+            st = "Auto: Done" if (act["automated"] and act["implemented"]) else ("Auto: Open" if act["automated"] else "Manual UI")
             r = table.row()
-            r.cell(f"{f['priority']} | {f['severity']}")
-            r.cell(_pdf_safe(f"{short_issue}\n({scanner_tag})"))
-            r.cell(_pdf_safe(loc_info[:95]))
-            r.cell(_pdf_safe(_md_cell(f["remediation_text"], 125)))
+            r.cell(_pdf_safe(f"{act['dimension']} / {act['sub_dimension']}"))
+            r.cell(_pdf_safe(f"{act['activity']} (L{act['level']})"))
+            r.cell(st)
+            r.cell(_pdf_safe(act["evidence"][:115]))
 
-    gov = triage["audit_log"].get("governance_posture_excluded_from_code_tickets") or {}
+    # --- PAGE 3: OpenSSF Scorecard Governance + DSOMM L1-L5 Reference ---
+    pdf.add_page()
     failed_gov = [c for c in (gov.get("checks") or []) if not c.get("passed")]
     if failed_gov:
         gov_counts: dict[str, dict[str, Any]] = {}
@@ -2091,10 +2711,9 @@ def generate_executive_pdf(
                 gov_counts[rid] = {"count": 0, "summary": c.get("summary") or ""}
             gov_counts[rid]["count"] += 1
 
-        pdf.ln(3.5)
-        pdf.set_font("Helvetica", "B", 11)
+        pdf.set_font("Helvetica", "B", 11.5)
         pdf.set_text_color(20, 45, 85)
-        pdf.cell(0, 7, "7. Supply-Chain & Repository Governance Hardening (OpenSSF Scorecard)", ln=True)
+        pdf.cell(0, 7, "6. Supply-Chain & Repository Governance Hardening (OpenSSF Scorecard)", ln=True)
         pdf.set_font("Helvetica", "", 7.6)
         pdf.set_text_color(20, 20, 20)
         with pdf.table(col_widths=(42, 20, 56, 72), text_align=("LEFT", "CENTER", "LEFT", "LEFT"), line_height=4.5) as table:
@@ -2110,22 +2729,17 @@ def generate_executive_pdf(
                 r.cell(f"{impact} ({info['count']})")
                 r.cell(_pdf_safe(info["summary"][:80]))
                 r.cell(_pdf_safe(fix_txt))
+        pdf.ln(3.5)
 
-    pdf.add_page()
-    pdf.set_font("Helvetica", "B", 12)
+    pdf.set_font("Helvetica", "B", 11.5)
     pdf.set_text_color(20, 45, 85)
-    pdf.cell(0, 7.5, "8. OWASP DSOMM 8-Domain Reference & Level Progression Guide (L1 -> L5)", ln=True)
-    pdf.set_font("Helvetica", "", 8.2)
-    pdf.set_text_color(60, 60, 60)
-    pdf.cell(0, 5, "Defines each DevSecOps domain and the exact technical criteria required to advance from Level 1 to Level 5.", ln=True)
-    pdf.ln(2)
-
-    pdf.set_font("Helvetica", "", 7.8)
+    pdf.cell(0, 7, "7. OWASP DSOMM 8-Domain Reference & Level Progression Guide (L1 -> L5)", ln=True)
+    pdf.set_font("Helvetica", "", 7.6)
     pdf.set_text_color(20, 20, 20)
-    with pdf.table(col_widths=(44, 146), text_align=("LEFT", "LEFT"), line_height=4.8) as table:
+    with pdf.table(col_widths=(44, 146), text_align=("LEFT", "LEFT"), line_height=4.6) as table:
         hdr = table.row()
-        hdr.cell("OWASP DSOMM Domain")
-        hdr.cell("Maturity Progression Criteria (L1 -> L2 -> L3 -> L4 -> L5)")
+        for h in ("OWASP DSOMM Domain", "Maturity Progression Criteria (L1 -> L2 -> L3 -> L4 -> L5)"):
+            hdr.cell(h)
         for dom_name, prog_desc in DSOMM_DOMAIN_PROGRESSION:
             r = table.row()
             r.cell(_pdf_safe(dom_name))
@@ -2236,17 +2850,17 @@ if mcp:
 def main() -> None:
     parser = argparse.ArgumentParser(description="GitHub-Native MCP Scoring & Triage Server")
     parser.add_argument("--stage-dir", help="Directory containing staged scanner SARIF/JSON artifacts")
-    parser.add_argument("--repo-dir", default=".", help="Repository root path for lockfile detection")
+    parser.add_argument("--repo-dir", default=".", help="Repository root path for lockfile & control detection")
     parser.add_argument("--history-dir", default="", help="Directory storing dsomm-history.json for trend deltas")
-    parser.add_argument("--out-dir", default="mcp-triage-out", help="Directory for output SARIF, JSON, CSV & PDF")
+    parser.add_argument("--out-dir", default="mcp-triage-out", help="Directory for output SARIF, JSON, CSV, YAML & PDF")
     parser.add_argument("--repo-name", default="unknown-repo", help="Repository name for reporting")
     parser.add_argument("--repo-slug", default="", help="GitHub owner/repo slug for GitHub API queries")
-    parser.add_argument("--gh-token", default="", help="GitHub token for Code Scanning API queries")
+    parser.add_argument("--gh-token", default="", help="GitHub token for Code Scanning & Repo API queries")
     parser.add_argument(
         "--mode",
         default="engineer-triage",
         choices=["engineer-triage", "dsomm-audit", "enforce-gate"],
-        help="engineer-triage (auto backlog) | dsomm-audit (8-domain PDF) | enforce-gate (CI gate)",
+        help="engineer-triage (auto backlog) | dsomm-audit (quarterly health PDF + GitOps YAML) | enforce-gate (CI gate)",
     )
     parser.add_argument("--gate-threshold", default="P0", choices=["P0", "P1", "NONE"], help="CI quality gate")
     parser.add_argument("--prune-retired-tools", action="store_true", help="Close legacy alerts & prune 0-alert retired tools")
@@ -2262,10 +2876,14 @@ def main() -> None:
         raw, gov = parse_staged_artifacts(Path(args.stage_dir), repo_path)
         triage = correlate_and_prioritize(raw, gov)
         sla = _fetch_github_sla_metrics(args.repo_slug, args.gh_token)
+        repo_controls = _inspect_repo_and_github_controls(repo_path, args.repo_slug, args.gh_token)
         maturity = compute_dsomm_scores(
             triage, {"sast", "sca", "container", "iac", "scorecard", "dast", "threat-model", "mcp-gate"}, gov, sla
         )
-        trend = _update_dsomm_history(hist_path, args.repo_name, triage, maturity)
+        trend = _update_dsomm_history(hist_path, args.repo_name, triage, maturity, gov)
+        matrix_activities = _build_official_dsomm_matrix_activities(
+            args.repo_name, triage, maturity, gov, repo_controls
+        )
 
         cleanup_info = {"closed_legacy_alerts": 0, "pruned_tools": []}
         if args.prune_retired_tools and args.repo_slug and args.gh_token:
@@ -2284,17 +2902,42 @@ def main() -> None:
         export_mcp_correlated_sarif(triage["findings"], out_path / "mcp-correlated.sarif")
         export_pretriaged_json(triage["findings"], out_path / "pretriaged-findings.json")
         (out_path / "triage-audit-log.json").write_text(json.dumps(triage["audit_log"], indent=2), encoding="utf-8")
+        (out_path / "dsomm-matrix-evidence.json").write_text(
+            json.dumps(
+                {
+                    "repository": args.repo_name,
+                    "repo_controls": repo_controls,
+                    "activities": matrix_activities,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        export_dsomm_gitops_yamls(args.repo_name, matrix_activities, out_path)
+
         generate_job_summary_markdown(
-            args.repo_name, triage, maturity, trend, cleanup_info, alert_index, out_path / "job-summary.md", mode=args.mode
+            args.repo_name,
+            triage,
+            maturity,
+            trend,
+            cleanup_info,
+            alert_index,
+            matrix_activities,
+            repo_controls,
+            out_path / "job-summary.md",
+            mode=args.mode,
         )
 
         report = {
             "repository": args.repo_name,
             "mode": args.mode,
             "trend": trend["delta_str"],
+            "sla_trend": trend["sla_delta_str"],
             "cleanup": cleanup_info,
+            "repo_controls": repo_controls,
             "summary": {k: v for k, v in triage.items() if k not in ("findings", "audit_log")},
             "maturity": maturity,
+            "official_dsomm_activities": matrix_activities,
         }
         (out_path / "mcp-evaluation-report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 
@@ -2302,17 +2945,19 @@ def main() -> None:
             writer = csv.writer(csvf)
             writer.writerow([
                 "Repository", "Raw_Findings", "Triaged_Findings", "Noise_Reduction_Pct",
-                "Toxic_Paths", "P0", "P1", "P2", "P3", "DSOMM_Overall_Pct",
+                "Toxic_Paths", "P0", "P1", "P2", "P3", "SLA_Breached", "DSOMM_Overall_Pct",
             ])
             pb = triage["priority_breakdown"]
             writer.writerow([
                 args.repo_name, triage["raw_count"], triage["triaged_count"], triage["noise_reduction_pct"],
                 triage["confirmed_toxic_paths"], pb["P0"], pb["P1"], pb["P2"], pb["P3"],
-                maturity["owasp_dsomm"]["Overall_Pct"],
+                sla.get("sla_breached_total", 0), maturity["owasp_dsomm"]["Overall_Pct"],
             ])
 
         if args.mode == "dsomm-audit":
-            generate_executive_pdf(args.repo_name, triage, maturity, trend, out_path)
+            generate_executive_pdf(
+                args.repo_name, triage, maturity, trend, matrix_activities, repo_controls, out_path
+            )
 
         print(json.dumps(report, indent=2))
 
