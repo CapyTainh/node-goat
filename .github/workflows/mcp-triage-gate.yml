@@ -3,10 +3,13 @@ name: "Stage 3: Daily Engineering Vulnerability Triage & SLA Gate"
 on:
   workflow_run:
     workflows:
-      - "Stage 1: Static, SCA, Container & Supply Chain Scan"
       - "Stage 2: Ephemeral Runtime DAST Scan (OWASP ZAP)"
     types: [completed]
   workflow_dispatch:
+
+concurrency:
+  group: daily-triage-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -35,7 +38,12 @@ jobs:
             const path = require('path');
             const { execSync } = require('child_process');
             fs.mkdirSync('staged-artifacts', { recursive: true });
-            const names = ['node-goat-sast-sca-iac-artifacts', 'node-goat-dast-artifacts'];
+            const names = [
+              'node-goat-static-scan-reports',
+              'node-goat-dast-report',
+              'node-goat-sast-sca-iac-artifacts',
+              'node-goat-dast-artifacts',
+            ];
             for (const name of names) {
               try {
                 const res = await github.rest.actions.listArtifactsForRepo({
@@ -54,8 +62,9 @@ jobs:
                 const zipPath = path.join('staged-artifacts', `${name}.zip`);
                 fs.writeFileSync(zipPath, Buffer.from(dl.data));
                 execSync(`unzip -oq "${zipPath}" -d "staged-artifacts/${name}"`);
+                core.info(`Extracted artifact: ${name}`);
               } catch (e) {
-                core.info(`Artifact ${name} not yet available: ${e.message}`);
+                core.info(`Artifact ${name} skipped: ${e.message}`);
               }
             }
 
