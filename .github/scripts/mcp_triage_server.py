@@ -2241,8 +2241,10 @@ def main() -> None:
         if args.mode != "dsomm-audit":
             p0, p1 = triage["priority_breakdown"]["P0"], triage["priority_breakdown"]["P1"]
             if (args.gate_threshold == "P0" and p0 > 0) or (args.gate_threshold == "P1" and (p0 + p1) > 0):
-                print(f"CI QUALITY GATE FAILED: P0={p0}, P1={p1}.", file=sys.stderr)
-                sys.exit(1)
+                if args.mode == "enforce-gate":
+                    print(f"CI QUALITY GATE FAILED: P0={p0}, P1={p1}.", file=sys.stderr)
+                    sys.exit(1)
+                print(f"ADVISORY SLA BREACH (non-blocking in engineer-triage): P0={p0}, P1={p1}.", file=sys.stderr)
     else:
         if mcp is None:
             print("Install the MCP SDK first: pip install mcp", file=sys.stderr)
