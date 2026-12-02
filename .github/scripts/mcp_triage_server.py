@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """
 100% GitHub-Native MCP Scoring, Image-Level Container Consolidation, Inline SCA Dependency-Tree Triage,
 EPSS/CISA KEV Enrichment, Route- & Severity-Aware Toxic Correlation, Same-File Multi-Line Top-15 Deduplication,
@@ -1006,7 +1006,7 @@ def parse_staged_artifacts(stage_dir: Path, repo_dir: Path | None = None) -> tup
                         "references": list(dict.fromkeys(refs)),
                     })
 
-    # 3. Checkov JSON (iac-cicd-layer — repo's own IaC/CI files)
+    # 3. Checkov JSON (iac-cicd-layer â€” repo's own IaC/CI files)
     for path in stage_dir.rglob("*results_json.json"):
         raw_ckv = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
         reports = raw_ckv if isinstance(raw_ckv, list) else [raw_ckv]
@@ -2399,7 +2399,7 @@ def generate_job_summary_markdown(
         lines = [
             f"## OWASP DSOMM Quarterly Health Check & GitOps Audit (`{repo_name}`)",
             "",
-            "> **Local DSOMM Continuation:** Download `{repo_name}-mcp-triage-report` (containing `team-progress.yaml`, `team-evidence.yaml`, and `management-maturity-report.pdf`) or run `.\sync-dsomm.ps1` on Windows to mount this verified CI & GitHub API evidence into your local `wurstbrot/dsomm` container and complete the remaining manual attestations.",
+            "> **Local DSOMM Continuation:** Download `{repo_name}-mcp-triage-report` (containing `team-progress.yaml`, `team-evidence.yaml`, and `management-maturity-report.pdf`) and run `docker run --rm -p 8080:8080 wurstbrot/dsomm:latest` locally to review this verified CI & GitHub API evidence in the DSOMM matrix and complete the remaining manual attestations.",
             "",
             "### 1. Executive & Repository Health Summary",
             "| Health Metric | Current Status & Audit Telemetry |",
