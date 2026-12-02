@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
 100% GitHub-Native MCP Scoring, Image-Level Container Consolidation, Inline SCA Dependency-Tree Triage,
-EPSS/CISA KEV Enrichment, Route- & Severity-Aware Toxic Correlation, Same-File Top-15 Deduplication,
-Legacy Alert & Retired Tool Cleanup, Interactive FastMCP IDE Tools & SLA/Trend-Aware OWASP DSOMM Engine.
+EPSS/CISA KEV Enrichment, Route- & Severity-Aware Toxic Correlation, Same-File Multi-Line Top-15 Deduplication,
+Direct GitHub Code Scanning Alert Hyperlinking, Legacy Alert & Retired Tool Cleanup, Interactive FastMCP IDE Tools
+& SLA/Trend-Aware OWASP DSOMM Engine.
 """
 
 import argparse
@@ -69,7 +70,7 @@ DSOMM_AXIS_LABELS = {
 }
 
 LAYER_DISPLAY_INFO = {
-    "code-layer": ("SAST (App & Workflow Code)", "Preserved per file:line (deduplicated per file in Top 15)"),
+    "code-layer": ("SAST (App & Workflow Code)", "Preserved per file:line (all lines listed per file in Top 15)"),
     "iac-cicd-layer": ("IaC & CI/CD Policies", "Preserved per file:line (repo-owned IaC/CI only)"),
     "dependency-layer": ("SCA (Repo Dependencies)", "Grouped by shared CVE across lockfile packages"),
     "container-layer": ("Container Image OS/Libs", "Consolidated into 1 image-level hardening alert"),
@@ -306,6 +307,147 @@ def _enrich_cves_with_epss_and_kev(cves: set[str]) -> dict[str, dict[str, Any]]:
     return intel
 
 
+def _fetch_open_code_scanning_alerts(repo_slug: str, gh_token: str) -> list[dict[str, Any]]:
+    if not repo_slug or not gh_token:
+        return []
+    headers = {
+        "Authorization": f"Bearer {gh_token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    all_alerts: list[dict[str, Any]] = []
+    for page in range(1, 4):
+        try:
+            req = urllib.request.Request(
+                f"https://api.github.com/repos/{repo_slug}/code-scanning/alerts?state=open&per_page=100&page={page}",
+                headers=headers,
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                batch = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            if not isinstance(batch, list) or not batch:
+                break
+            all_alerts.extend(a for a in batch if isinstance(a, dict))
+            if len(batch) < 100:
+                break
+        except Exception:
+            break
+    return all_alerts
+
+
+def _fetch_default_branch(repo_slug: str, gh_token: str) -> str:
+    if not repo_slug or not gh_token:
+        return "main"
+    try:
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{repo_slug}",
+            headers={
+                "Authorization": f"Bearer {gh_token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            meta = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            return meta.get("default_branch") or "main"
+    except Exception:
+        return "main"
+
+
+def _build_github_alert_index(
+    repo_slug: str,
+    gh_token: str,
+) -> dict[str, Any]:
+    """
+    Indexes open GitHub Code Scanning alerts so every triaged finding (and every individual
+    line number in a multi-line file) can hyperlink directly to its exact Code Scanning alert
+    (or fall back to the exact file#L<line> blob URL on the repository's default branch).
+    """
+    default_branch = _fetch_default_branch(repo_slug, gh_token)
+    index: dict[str, Any] = {
+        "repo_slug": repo_slug,
+        "default_branch": default_branch,
+        "by_path_line_rule": {},
+        "by_path_line": {},
+        "by_rule": {},
+        "by_path": {},
+    }
+    if not repo_slug or not gh_token:
+        return index
+
+    alerts = _fetch_open_code_scanning_alerts(repo_slug, gh_token)
+    for a in alerts:
+        anum = a.get("number")
+        html_url = a.get("html_url") or (f"https://github.com/{repo_slug}/security/code-scanning/{anum}" if anum else "")
+        if not html_url:
+            continue
+        rule_id = ((a.get("rule") or {}).get("id") or "")
+        loc = ((a.get("most_recent_instance") or {}).get("location") or {})
+        fpath = (loc.get("path") or "").lstrip("/")
+        sline = max(int(loc.get("start_line") or 1), 1)
+
+        if fpath and rule_id:
+            index["by_path_line_rule"].setdefault((fpath, sline, rule_id), html_url)
+            short_rid = rule_id.split("/")[-1]
+            index["by_path_line_rule"].setdefault((fpath, sline, short_rid), html_url)
+        if fpath:
+            index["by_path_line"].setdefault((fpath, sline), html_url)
+            index["by_path"].setdefault(fpath, html_url)
+        if rule_id:
+            index["by_rule"].setdefault(rule_id, html_url)
+            index["by_rule"].setdefault(rule_id.split("/")[-1], html_url)
+
+    return index
+
+
+def _resolve_finding_link(
+    f: dict[str, Any],
+    alert_index: dict[str, Any],
+    specific_line: int | None = None,
+) -> str:
+    repo_slug = alert_index.get("repo_slug") or ""
+    if not repo_slug:
+        return ""
+
+    default_branch = alert_index.get("default_branch") or "main"
+    fpath = (f.get("file_path") or "").lstrip("/")
+    line = max(int(specific_line if specific_line is not None else (f.get("line") or 1)), 1)
+    rule_id = f.get("rule_id") or ""
+    short_rid = rule_id.split("/")[-1]
+
+    if f.get("layer") == "container-layer":
+        return (
+            alert_index["by_rule"].get("mcp/container-image-hardening")
+            or f"https://github.com/{repo_slug}/security/code-scanning?query=is%3Aopen+tool%3AMCP-Correlated-Triage"
+        )
+
+    if fpath:
+        hit = (
+            alert_index["by_path_line_rule"].get((fpath, line, rule_id))
+            or alert_index["by_path_line_rule"].get((fpath, line, short_rid))
+            or alert_index["by_path_line"].get((fpath, line))
+        )
+        if hit:
+            return hit
+
+    if specific_line is None:
+        hit_rule = (
+            alert_index["by_rule"].get(rule_id)
+            or alert_index["by_rule"].get(short_rid)
+            or (alert_index["by_path"].get(fpath) if fpath else "")
+        )
+        if hit_rule:
+            return hit_rule
+
+    if fpath and fpath not in ("Dockerfile", "runtime endpoint"):
+        encoded_path = urllib.parse.quote(fpath, safe="/")
+        return f"https://github.com/{repo_slug}/blob/{default_branch}/{encoded_path}#L{line}"
+
+    if fpath == "Dockerfile":
+        return f"https://github.com/{repo_slug}/blob/{default_branch}/Dockerfile#L{line}"
+
+    return f"https://github.com/{repo_slug}/security/code-scanning"
+
+
 def _cleanup_legacy_alerts_and_tools(
     repo_slug: str,
     gh_token: str,
@@ -314,8 +456,9 @@ def _cleanup_legacy_alerts_and_tools(
 ) -> dict[str, Any]:
     """
     1. Automatically dismisses legacy alerts left over from retired tools (e.g. `SecOps MCP Cross-Layer Triage`),
-       superseded individual `[Container] CVE-*` alerts in `MCP-Correlated-Triage`, or Checkov alerts
-       pointing at Pulumi-managed SecOps files (`.github/workflows/scheduled-security.yml`, etc.).
+       superseded individual `[Container] CVE-*` alerts in `MCP-Correlated-Triage`, or ANY scanner alert
+       (Semgrep, Checkov, CodeQL) pointing at Pulumi-managed SecOps files (`.github/workflows/dast-scan.yml`,
+       `mcp-triage-gate.yml`, `scheduled-security.yml`, `threat-model.yml`, `.github/scripts/mcp_triage_server.py`).
     2. Deletes 0-alert Code Scanning analyses for retired tools so the Tool filter stays clean.
     """
     result = {"closed_legacy_alerts": 0, "pruned_tools": []}
@@ -330,55 +473,42 @@ def _cleanup_legacy_alerts_and_tools(
     retired_tool_names = {"SecOps MCP Cross-Layer Triage", "Scorecard"}
 
     try:
-        req = urllib.request.Request(
-            f"https://api.github.com/repos/{repo_slug}/code-scanning/alerts?state=open&per_page=100",
-            headers=headers,
-        )
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            open_alerts = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        open_alerts = _fetch_open_code_scanning_alerts(repo_slug, gh_token)
 
-        if isinstance(open_alerts, list):
-            for a in open_alerts:
-                if not isinstance(a, dict):
-                    continue
-                anum = a.get("number")
-                tname = ((a.get("tool") or {}).get("name") or "")
-                rule_id = ((a.get("rule") or {}).get("id") or "")
-                loc_path = (((a.get("most_recent_instance") or {}).get("location") or {}).get("path") or "").lstrip("/")
+        for a in open_alerts:
+            anum = a.get("number")
+            tname = ((a.get("tool") or {}).get("name") or "")
+            rule_id = ((a.get("rule") or {}).get("id") or "")
+            loc_path = (((a.get("most_recent_instance") or {}).get("location") or {}).get("path") or "").lstrip("/")
 
-                is_retired_tool = tname in retired_tool_names or (tname not in active_tools and tname in ("CodeQL", "Semgrep OSS"))
-                is_superseded_container_item = (
-                    tname == "MCP-Correlated-Triage"
-                    and rule_id != "mcp/container-image-hardening"
-                    and not rule_id.startswith("mcp/toxic-path-")
+            is_retired_tool = tname in retired_tool_names or (tname not in active_tools and tname in ("CodeQL", "Semgrep OSS"))
+            is_superseded_container_item = (
+                tname == "MCP-Correlated-Triage"
+                and rule_id != "mcp/container-image-hardening"
+                and not rule_id.startswith("mcp/toxic-path-")
+            )
+            is_secops_control_plane_alert = loc_path in MANAGED_SECOPS_PATHS
+
+            if anum and (is_retired_tool or is_superseded_container_item or is_secops_control_plane_alert):
+                patch_body = json.dumps({
+                    "state": "dismissed",
+                    "dismissed_reason": "won't fix",
+                    "dismissed_comment": "Superseded / Pulumi-managed SecOps control-plane file excluded automatically.",
+                }).encode("utf-8")
+                patch_req = urllib.request.Request(
+                    f"https://api.github.com/repos/{repo_slug}/code-scanning/alerts/{anum}",
+                    data=patch_body,
+                    headers={**headers, "Content-Type": "application/json"},
+                    method="PATCH",
                 )
-                is_secops_workflow_alert = tname.lower() == "checkov" and loc_path in MANAGED_SECOPS_PATHS
-
-                if anum and (is_retired_tool or is_superseded_container_item or is_secops_workflow_alert):
-                    patch_body = json.dumps({
-                        "state": "dismissed",
-                        "dismissed_reason": "won't fix",
-                        "dismissed_comment": "Superseded / cleaned up automatically by SecOps MCP control plane.",
-                    }).encode("utf-8")
-                    patch_req = urllib.request.Request(
-                        f"https://api.github.com/repos/{repo_slug}/code-scanning/alerts/{anum}",
-                        data=patch_body,
-                        headers={**headers, "Content-Type": "application/json"},
-                        method="PATCH",
-                    )
-                    try:
-                        with urllib.request.urlopen(patch_req, timeout=10):
-                            result["closed_legacy_alerts"] += 1
-                    except Exception:
-                        pass
+                try:
+                    with urllib.request.urlopen(patch_req, timeout=10):
+                        result["closed_legacy_alerts"] += 1
+                except Exception:
+                    pass
 
         if prune_tools:
-            req2 = urllib.request.Request(
-                f"https://api.github.com/repos/{repo_slug}/code-scanning/alerts?state=open&per_page=100",
-                headers=headers,
-            )
-            with urllib.request.urlopen(req2, timeout=12) as resp2:
-                remaining_alerts = json.loads(resp2.read().decode("utf-8", errors="ignore"))
+            remaining_alerts = _fetch_open_code_scanning_alerts(repo_slug, gh_token)
             tools_with_open_alerts = {
                 ((a.get("tool") or {}).get("name") or "") for a in remaining_alerts if isinstance(a, dict)
             }
@@ -432,18 +562,8 @@ def _fetch_github_sla_metrics(repo_slug: str = "", gh_token: str = "") -> dict[s
 
     today = dt.date.today()
     try:
-        req = urllib.request.Request(
-            f"https://api.github.com/repos/{repo_slug}/code-scanning/alerts?state=open&per_page=100",
-            headers={
-                "Authorization": f"Bearer {gh_token}",
-                "Accept": "application/vnd.github+json",
-                "X-GitHub-Api-Version": "2022-11-28",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            alerts = json.loads(resp.read().decode("utf-8", errors="ignore"))
-
-        if isinstance(alerts, list):
+        alerts = _fetch_open_code_scanning_alerts(repo_slug, gh_token)
+        if alerts:
             ages: list[int] = []
             breached_by_layer: dict[str, int] = {}
             total_breached = 0
@@ -610,6 +730,14 @@ def parse_staged_artifacts(stage_dir: Path, repo_dir: Path | None = None) -> tup
                         })
                         continue
 
+                    locations = res.get("locations") or [{}]
+                    first_loc = locations[0] if locations and isinstance(locations[0], dict) else {}
+                    loc = first_loc.get("physicalLocation") or {}
+                    file_path = ((loc.get("artifactLocation") or {}).get("uri") or "").lstrip("/")
+                    if file_path in MANAGED_SECOPS_PATHS:
+                        continue
+                    line = max(int((loc.get("region") or {}).get("startLine") or 1), 1)
+
                     cwe = next((_normalize_cwe(t) for t in tags if "cwe" in str(t).lower()), "")
                     if not cwe:
                         cwe = _normalize_cwe(rule_id)
@@ -618,12 +746,6 @@ def parse_staged_artifacts(stage_dir: Path, repo_dir: Path | None = None) -> tup
                     sev = _severity_from_sarif(level, props.get("security-severity"))
                     if default_layer == "code-layer" and cwe in WEB_EXPLOITABLE_CWES and sev in ("Medium", "Low"):
                         sev = "High"
-
-                    locations = res.get("locations") or [{}]
-                    first_loc = locations[0] if locations and isinstance(locations[0], dict) else {}
-                    loc = first_loc.get("physicalLocation") or {}
-                    file_path = (loc.get("artifactLocation") or {}).get("uri") or ""
-                    line = (loc.get("region") or {}).get("startLine") or 1
 
                     short_label = _short_sast_name(rule_id, cwe)
                     full_desc = _clean_semgrep_text(
@@ -670,7 +792,9 @@ def parse_staged_artifacts(stage_dir: Path, repo_dir: Path | None = None) -> tup
             data = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
             artifact_name = data.get("ArtifactName") or "Dockerfile"
             for result in data.get("Results") or []:
-                target = result.get("Target") or ""
+                target = (result.get("Target") or "").lstrip("/")
+                if target in MANAGED_SECOPS_PATHS:
+                    continue
                 res_class = (result.get("Class") or "").lower()
                 res_type = (result.get("Type") or "").lower()
                 if layer == "dependency-layer" and target and (res_class == "lang-pkgs" or res_type in LANG_PKG_TYPES):
@@ -967,7 +1091,7 @@ def correlate_and_prioritize(findings: list[dict[str, Any]], gov_summary: dict[s
             group_reason = f"Same OWASP ZAP rule `{item['rule_id']}` across multiple live endpoints"
         else:
             key = f"{item['layer']}|{item['rule_id']}|{item['file_path']}|{item['line']}"
-            group_reason = "Line-level preservation (same-file lines deduplicated in Top 15 summary)"
+            group_reason = "Line-level preservation (all lines per file listed together in Top 15)"
 
         loc_str = f"{item['file_path']}:{item['line']}" if item["file_path"] else ""
 
@@ -1196,13 +1320,13 @@ def correlate_and_prioritize(findings: list[dict[str, Any]], gov_summary: dict[s
 
 def _select_balanced_top_findings(triaged_findings: list[dict[str, Any]], limit: int = 15) -> list[dict[str, Any]]:
     """
-    Deduplicates adjacent lines of the same `(rule_id, file_path)` in the Top 15 summary
-    (recording `same_file_extra_lines`) and balances top items across all active security layers.
+    Groups multiple occurrences of the same `(rule_id, file_path)` into a single Top-15 row while
+    preserving EVERY exact affected line number (`same_file_lines`) so engineers see all affected lines.
     """
-    file_rule_counts: dict[tuple[str, str], int] = {}
+    file_rule_lines: dict[tuple[str, str], set[int]] = {}
     for f in triaged_findings:
         key = (f["rule_id"], f.get("file_path") or "")
-        file_rule_counts[key] = file_rule_counts.get(key, 0) + 1
+        file_rule_lines.setdefault(key, set()).add(max(int(f.get("line") or 1), 1))
 
     deduped_pool: list[dict[str, Any]] = []
     seen_file_rules: set[tuple[str, str]] = set()
@@ -1211,8 +1335,10 @@ def _select_balanced_top_findings(triaged_findings: list[dict[str, Any]], limit:
         if f["layer"] in ("code-layer", "iac-cicd-layer") and key[1] and key in seen_file_rules:
             continue
         seen_file_rules.add(key)
+        all_lines = sorted(file_rule_lines.get(key) or {max(int(f.get("line") or 1), 1)})
         copy_item = dict(f)
-        copy_item["same_file_extra_lines"] = max(file_rule_counts.get(key, 1) - 1, 0)
+        copy_item["same_file_lines"] = all_lines
+        copy_item["same_file_extra_lines"] = max(len(all_lines) - 1, 0)
         deduped_pool.append(copy_item)
 
     if len(deduped_pool) <= limit:
@@ -1619,12 +1745,43 @@ def export_pretriaged_json(triaged_findings: list[dict[str, Any]], out_path: Pat
     out_path.write_text(json.dumps({"findings": records}, indent=2), encoding="utf-8")
 
 
+def _format_location_cell(f: dict[str, Any], alert_index: dict[str, Any]) -> str:
+    if f.get("dependency_chains"):
+        chains = f["dependency_chains"]
+        primary = f"`{f['dependency_type']}`: `{_md_cell(chains[0], 95)}`"
+        if len(chains) > 1:
+            extra_pkgs = ", ".join(f"`{p}`" for p in (f.get("affected_packages") or [])[1:5])
+            suffix = f" (+{len(chains) - 1} more: {extra_pkgs})" if extra_pkgs else f" (+{len(chains) - 1} more packages)"
+            return primary + suffix
+        return primary
+
+    if f["layer"] == "runtime-layer" and f.get("endpoints"):
+        eps = f["endpoints"]
+        shown = ", ".join(f"`{_md_cell(ep, 45)}`" for ep in eps[:4])
+        if len(eps) > 4:
+            shown += f" (+{len(eps) - 4} more endpoints)"
+        return shown
+
+    fpath = _md_cell(f.get("file_path") or "", 65)
+    lines = f.get("same_file_lines") or [max(int(f.get("line") or 1), 1)]
+    if alert_index.get("repo_slug"):
+        line_links = [
+            f"[L{ln}]({_resolve_finding_link(f, alert_index, specific_line=ln)})"
+            for ln in lines
+        ]
+        return f"`{fpath}`: {', '.join(line_links)}"
+
+    line_nums = ", ".join(str(ln) for ln in lines)
+    return f"`{fpath}:{line_nums}`"
+
+
 def generate_job_summary_markdown(
     repo_name: str,
     triage: dict[str, Any],
     maturity: dict[str, Any],
     trend: dict[str, Any],
     cleanup_info: dict[str, Any],
+    alert_index: dict[str, Any],
     out_path: Path,
     mode: str = "engineer-triage",
 ) -> None:
@@ -1664,7 +1821,7 @@ def generate_job_summary_markdown(
     if cleanup_info.get("closed_legacy_alerts") or cleanup_info.get("pruned_tools"):
         pruned_str = ", ".join(cleanup_info.get("pruned_tools") or []) or "none"
         lines.append(
-            f"| **Legacy Hygiene & Tool Cleanup** | Closed `{cleanup_info.get('closed_legacy_alerts', 0)}` legacy/superseded alerts | Pruned tools: `{pruned_str}` |"
+            f"| **Legacy Hygiene & Tool Cleanup** | Closed `{cleanup_info.get('closed_legacy_alerts', 0)}` legacy/control-plane alerts | Pruned tools: `{pruned_str}` |"
         )
 
     lines.extend([
@@ -1695,23 +1852,19 @@ def generate_job_summary_markdown(
 
     lines.extend([
         "",
-        "### Top 15 Prioritized Engineering Remediation Actions (Same-File Deduplicated & Balanced)",
-        "| Priority / Sev | Layer / Tool | Vulnerability | Location / Dependency Path | Reachability & FP Check | Concrete Engineering Fix |",
+        "### Top 15 Prioritized Engineering Remediation Actions (Same-File Grouped & Direct-Linked)",
+        "| Priority / Sev | Layer / Tool | Vulnerability (Click to Open Alert) | Affected Locations / Lines | Reachability & FP Check | Concrete Engineering Fix |",
         "| :---: | :---: | :--- | :--- | :--- | :--- |",
     ])
     for f in top_items:
-        extra = f.get("same_file_extra_lines", 0)
-        extra_suffix = f" (+{extra} more line{'s' if extra > 1 else ''})" if extra > 0 else ""
-        loc_info = (
-            f"`{f['dependency_type']}`: `{_md_cell(f['dependency_chains'][0], 95)}`"
-            if f.get("dependency_chains")
-            else f"`{_md_cell(f['file_path'], 65)}:{f['line']}`{extra_suffix}"
-        )
+        loc_info = _format_location_cell(f, alert_index)
         short_issue = _md_cell(f.get("short_title") or f["title"], 90)
+        issue_url = _resolve_finding_link(f, alert_index)
+        issue_cell = f"[{short_issue}]({issue_url})" if issue_url else short_issue
         insight_cell = _md_cell(f.get("triage_insight", ""), 120)
         fix_cell = _md_cell(f["remediation_text"], 145)
         lines.append(
-            f"| **{f['priority']}** ({f['severity']}) | {f['tool']} | {short_issue} | {loc_info} | {insight_cell} | {fix_cell} |"
+            f"| **{f['priority']}** ({f['severity']}) | {f['tool']} | {issue_cell} | {loc_info} | {insight_cell} | {fix_cell} |"
         )
 
     ref_rows: dict[str, dict[str, str]] = {}
@@ -1913,12 +2066,12 @@ def generate_executive_pdf(
         for h in ("Priority / Sev", "Vulnerability & Scanner", "Location / Dependency Path", "Concrete Engineering Fix"):
             hdr.cell(h)
         for f in _select_balanced_top_findings(triage["findings"], limit=16):
-            extra = f.get("same_file_extra_lines", 0)
-            extra_suffix = f" (+{extra} lines)" if extra > 0 else ""
+            all_lines = f.get("same_file_lines") or [max(int(f.get("line") or 1), 1)]
+            line_str = ", ".join(str(ln) for ln in all_lines)
             loc_info = (
                 f"{f['dependency_type']}: {f['dependency_chains'][0]}"
                 if f.get("dependency_chains")
-                else f"{f['file_path']}:{f['line']}{extra_suffix}"
+                else f"{f['file_path']}:{line_str}"
             )
             short_issue = f.get("short_title") or f["title"]
             scanner_tag = f["tool"] if f["rule_id"] in short_issue else f"{f['tool']} | {f['rule_id']}"
@@ -2126,11 +2279,13 @@ def main() -> None:
                 active_tool_names.discard("CodeQL")
             cleanup_info = _cleanup_legacy_alerts_and_tools(args.repo_slug, args.gh_token, active_tool_names, prune_tools=True)
 
+        alert_index = _build_github_alert_index(args.repo_slug, args.gh_token)
+
         export_mcp_correlated_sarif(triage["findings"], out_path / "mcp-correlated.sarif")
         export_pretriaged_json(triage["findings"], out_path / "pretriaged-findings.json")
         (out_path / "triage-audit-log.json").write_text(json.dumps(triage["audit_log"], indent=2), encoding="utf-8")
         generate_job_summary_markdown(
-            args.repo_name, triage, maturity, trend, cleanup_info, out_path / "job-summary.md", mode=args.mode
+            args.repo_name, triage, maturity, trend, cleanup_info, alert_index, out_path / "job-summary.md", mode=args.mode
         )
 
         report = {
