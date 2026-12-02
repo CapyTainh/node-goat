@@ -1,134 +1,96 @@
-name: "Stage 3: MCP Cross-Layer Correlation, Triage & DSOMM"
+name: "Stage 3: Daily Engineering Vulnerability Triage & SLA Gate"
+
 on:
   workflow_run:
     workflows:
+      - "Stage 1: Static, SCA, Container & Supply Chain Scan"
       - "Stage 2: Ephemeral Runtime DAST Scan (OWASP ZAP)"
     types: [completed]
   workflow_dispatch:
-    inputs:
-      run_mode:
-        description: "engineer-triage (prioritized backlog) | dsomm-audit (8-domain PDF + trend) | enforce-gate (fail on P0)"
-        required: true
-        default: "dsomm-audit"
-        type: choice
-        options:
-          - engineer-triage
-          - dsomm-audit
-          - enforce-gate
+
+permissions:
+  contents: read
+  security-events: write
+  actions: read
+  issues: write
 
 jobs:
-  mcp-triage-and-dsomm:
-    name: MCP Correlation, EPSS/KEV Triage & OWASP DSOMM
+  daily-engineering-triage:
+    name: Daily Engineering Triage & SLA Gate
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: read
-      security-events: write
     steps:
-      - name: Checkout Repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python & Reporting Dependencies
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.12"
 
-      - name: Install MCP & PDF Libraries
-        run: pip install mcp matplotlib fpdf2 numpy
+      - name: Download latest Stage 1 & Stage 2 scan artifacts
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const { execSync } = require('child_process');
+            fs.mkdirSync('staged-artifacts', { recursive: true });
+            const names = ['node-goat-sast-sca-iac-artifacts', 'node-goat-dast-artifacts'];
+            for (const name of names) {
+              try {
+                const res = await github.rest.actions.listArtifactsForRepo({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  name,
+                  per_page: 1,
+                });
+                if (!res.data.artifacts.length) continue;
+                const dl = await github.rest.actions.downloadArtifact({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  artifact_id: res.data.artifacts[0].id,
+                  archive_format: 'zip',
+                });
+                const zipPath = path.join('staged-artifacts', `${name}.zip`);
+                fs.writeFileSync(zipPath, Buffer.from(dl.data));
+                execSync(`unzip -oq "${zipPath}" -d "staged-artifacts/${name}"`);
+              } catch (e) {
+                core.info(`Artifact ${name} not yet available: ${e.message}`);
+              }
+            }
 
-      - name: Resolve Latest Completed Static, DAST & DSOMM History Run IDs
-        id: resolve_runs
+      - name: Run Daily Engineering Triage & Cross-Layer Correlation
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
-          mkdir -p staged-artifacts dsomm-history
-          STATIC_RUN_ID=$(gh run list --workflow="scheduled-security.yml" --status=completed --limit 1 --json databaseId --jq '.[0].databaseId // ""')
-          DAST_RUN_ID=$(gh run list --workflow="dast-scan.yml" --status=completed --limit 1 --json databaseId --jq '.[0].databaseId // ""')
-          HIST_RUN_ID=$(gh run list --workflow="mcp-triage-gate.yml" --status=completed --limit 1 --json databaseId --jq '.[0].databaseId // ""')
-          echo "static_run_id=$STATIC_RUN_ID" >> $GITHUB_OUTPUT
-          echo "dast_run_id=$DAST_RUN_ID" >> $GITHUB_OUTPUT
-          echo "hist_run_id=$HIST_RUN_ID" >> $GITHUB_OUTPUT
-          echo "Resolved Static: $STATIC_RUN_ID | DAST: $DAST_RUN_ID | History: $HIST_RUN_ID"
-
-      - name: Download Latest Static Scan Artifacts
-        if: steps.resolve_runs.outputs.static_run_id != ''
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          name: node-goat-static-scan-reports
-          run-id: ${{ steps.resolve_runs.outputs.static_run_id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          path: staged-artifacts/static
-
-      - name: Download Latest DAST Scan Artifacts
-        if: steps.resolve_runs.outputs.dast_run_id != ''
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          name: node-goat-dast-report
-          run-id: ${{ steps.resolve_runs.outputs.dast_run_id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          path: staged-artifacts/dast
-
-      - name: Download Previous DSOMM Trend History
-        if: steps.resolve_runs.outputs.hist_run_id != ''
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          name: node-goat-dsomm-history
-          run-id: ${{ steps.resolve_runs.outputs.hist_run_id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          path: dsomm-history
-
-      - name: Run MCP Correlation, EPSS/KEV Triage & OWASP DSOMM Engine
-        id: mcp_eval
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          MODE="engineer-triage"
-          EFFECTIVE_GATE="NONE"
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            MODE="${{ inputs.run_mode }}"
-            if [ "$MODE" = "enforce-gate" ]; then
-              EFFECTIVE_GATE="P0"
-            fi
-          fi
-
-          python3 .github/scripts/mcp_triage_server.py \
+          python .github/scripts/mcp_triage_server.py \
             --stage-dir staged-artifacts \
             --repo-dir . \
-            --history-dir dsomm-history \
             --out-dir mcp-triage-out \
             --repo-name "node-goat" \
             --repo-slug "${{ github.repository }}" \
-            --gh-token "$GH_TOKEN" \
-            --mode "$MODE" \
-            --gate-threshold "$EFFECTIVE_GATE" \
+            --gh-token "${{ secrets.GITHUB_TOKEN }}" \
+            --mode "engineer-triage" \
+            --gate-threshold "P0" \
             --prune-retired-tools
+          cat mcp-triage-out/job-summary.md >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload Consolidated Container Image Alert & P0 Toxic Paths to GitHub Code Scanning
-        if: always() && hashFiles('mcp-triage-out/mcp-correlated.sarif') != ''
+      - name: Upload Correlated MCP SARIF to GitHub Code Scanning
+        if: always()
         uses: github/codeql-action/upload-sarif@v3
         with:
           sarif_file: mcp-triage-out/mcp-correlated.sarif
-          category: mcp-correlated
+          category: mcp-correlated-triage
 
-      - name: Publish Prioritized Triage & DSOMM Summary to GitHub Actions
-        if: always() && hashFiles('mcp-triage-out/job-summary.md') != ''
-        run: cat mcp-triage-out/job-summary.md >> $GITHUB_STEP_SUMMARY
-
-      - name: Upload DSOMM Maturity PDF & Triage Artifacts
+      - name: Upload Daily Engineering Triage Artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: node-goat-mcp-triage-report
-          path: mcp-triage-out/
-          retention-days: 90
-
-      - name: Persist Updated DSOMM Trend History
-        if: always() && hashFiles('dsomm-history/dsomm-history.json') != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: node-goat-dsomm-history
-          path: dsomm-history/dsomm-history.json
-          retention-days: 90
+          name: node-goat-daily-engineering-triage
+          path: |
+            mcp-triage-out/mcp-correlated.sarif
+            mcp-triage-out/pretriaged-findings.json
+            mcp-triage-out/triage-audit-log.json
+            mcp-triage-out/benchmark-metrics.csv
+          retention-days: 30
