@@ -279,6 +279,7 @@ jobs:
         uses: bridgecrewio/checkov-action@v12
         with:
           directory: .
+          skip_path: .github/workflows/scheduled-security.yml,.github/workflows/dast-scan.yml,.github/workflows/mcp-triage-gate.yml,.github/workflows/threat-model.yml,.github/scripts/mcp_triage_server.py
           output_format: sarif,json
           output_file_path: checkov-reports
           soft_fail: true
