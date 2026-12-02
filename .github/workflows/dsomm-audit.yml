@@ -1,0 +1,117 @@
+name: "Stage 3 (Audit): OWASP DSOMM Repository Maturity & Evidence Check"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: read
+  actions: read
+
+jobs:
+  dsomm-repository-audit:
+    name: OWASP DSOMM Repository Maturity Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download latest Stage 1 & Stage 2 scan artifacts
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const { execSync } = require('child_process');
+            fs.mkdirSync('staged-artifacts', { recursive: true });
+            const names = ['node-goat-sast-sca-iac-artifacts', 'node-goat-dast-artifacts'];
+            for (const name of names) {
+              try {
+                const res = await github.rest.actions.listArtifactsForRepo({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  name,
+                  per_page: 1,
+                });
+                if (!res.data.artifacts.length) continue;
+                const dl = await github.rest.actions.downloadArtifact({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  artifact_id: res.data.artifacts[0].id,
+                  archive_format: 'zip',
+                });
+                const zipPath = path.join('staged-artifacts', `${name}.zip`);
+                fs.writeFileSync(zipPath, Buffer.from(dl.data));
+                execSync(`unzip -oq "${zipPath}" -d "staged-artifacts/${name}"`);
+              } catch (e) {
+                core.info(`Artifact ${name} not yet available: ${e.message}`);
+              }
+            }
+
+      - name: Install PDF report dependencies
+        run: pip install --quiet fpdf2 matplotlib numpy
+
+      - name: Restore prior DSOMM audit history
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const { execSync } = require('child_process');
+            fs.mkdirSync('dsomm-history', { recursive: true });
+            try {
+              const res = await github.rest.actions.listArtifactsForRepo({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                name: 'node-goat-dsomm-history',
+                per_page: 1,
+              });
+              if (res.data.artifacts.length) {
+                const dl = await github.rest.actions.downloadArtifact({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  artifact_id: res.data.artifacts[0].id,
+                  archive_format: 'zip',
+                });
+                fs.writeFileSync('dsomm-history.zip', Buffer.from(dl.data));
+                execSync('unzip -oq dsomm-history.zip -d dsomm-history');
+              }
+            } catch (e) {}
+
+      - name: Run OWASP DSOMM Repository Health & Sub-Dimension Evidence Audit
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          python .github/scripts/mcp_triage_server.py \
+            --stage-dir staged-artifacts \
+            --repo-dir . \
+            --history-dir dsomm-history \
+            --out-dir dsomm-audit-out \
+            --repo-name "node-goat" \
+            --repo-slug "${{ github.repository }}" \
+            --gh-token "${{ secrets.GITHUB_TOKEN }}" \
+            --mode "dsomm-audit"
+          cat dsomm-audit-out/job-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Persist DSOMM Audit History
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: node-goat-dsomm-history
+          path: dsomm-history/dsomm-history.json
+          retention-days: 90
+
+      - name: Upload DSOMM Maturity Audit PDF & Evidence Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: node-goat-dsomm-maturity-audit
+          path: |
+            dsomm-audit-out/dsomm-matrix-evidence.json
+            dsomm-audit-out/dsomm-repository-maturity-audit.pdf
+          retention-days: 90
