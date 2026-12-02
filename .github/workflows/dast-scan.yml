@@ -62,12 +62,14 @@ jobs:
             CANDIDATE_PORTS="$MANUAL_PORT"
           fi
 
+          TOP20_PORTS="80 443 3000 3001 4000 4200 5000 5173 7000 8000 8001 8008 8080 8081 8443 8888 9000 9090 9200 9443"
+
           if [ "$MODE" = "dockerfile" ]; then
             docker build -t ephemeral-dast-app:ci .
 
             FILE_PORTS=$(grep -iE '^EXPOSE\s+' Dockerfile | grep -oE '[0-9]+' || true)
             IMG_PORTS=$(docker inspect --format='{{range $p, $conf := .Config.ExposedPorts}}{{$p}} {{end}}' ephemeral-dast-app:ci 2>/dev/null | grep -oE '[0-9]+' || true)
-            ALL_PORTS=$(echo "$CANDIDATE_PORTS $FILE_PORTS $IMG_PORTS 80 3000 4000 5000 8000 8080 8888" | tr ' ' '\n' | awk '!seen[$0]++' | grep -E '^[0-9]+$' || true)
+            ALL_PORTS=$(echo "$CANDIDATE_PORTS $FILE_PORTS $IMG_PORTS $TOP20_PORTS" | tr ' ' '\n' | awk '!seen[$0]++' | grep -E '^[0-9]+$' || true)
 
             PORT_FLAGS=""
             for P in $ALL_PORTS; do
@@ -79,16 +81,20 @@ jobs:
           else
             docker compose up -d
             COMPOSE_PORTS=$(docker ps --format '{{.Ports}}' | grep -oE ':[0-9]+->' | tr -d ':->' || true)
-            ALL_PORTS=$(echo "$CANDIDATE_PORTS $COMPOSE_PORTS 80 3000 4000 5000 8000 8080 8888" | tr ' ' '\n' | awk '!seen[$0]++' | grep -E '^[0-9]+$' || true)
+            ALL_PORTS=$(echo "$CANDIDATE_PORTS $COMPOSE_PORTS $TOP20_PORTS" | tr ' ' '\n' | awk '!seen[$0]++' | grep -E '^[0-9]+$' || true)
           fi
 
           RESOLVED_URL=""
           for i in $(seq 1 35); do
             for P in $ALL_PORTS; do
-              CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 2 "http://127.0.0.1:${P}/" || true)
+              SCHEME="http"
+              if [ "$P" = "443" ] || [ "$P" = "8443" ] || [ "$P" = "9443" ]; then
+                SCHEME="https"
+              fi
+              CODE=$(curl -sk -o /dev/null -w "%{http_code}" --max-time 2 "${SCHEME}://127.0.0.1:${P}/" || true)
               if [ "$CODE" != "000" ] && [ -n "$CODE" ]; then
-                RESOLVED_URL="http://127.0.0.1:${P}"
-                echo "Detected live HTTP service at $RESOLVED_URL (HTTP $CODE)"
+                RESOLVED_URL="${SCHEME}://127.0.0.1:${P}"
+                echo "Detected live service at $RESOLVED_URL (HTTP $CODE)"
                 break 2
               fi
             done
