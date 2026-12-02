@@ -30,7 +30,7 @@ jobs:
             gh run download "$DAST_ID" -n "node-goat-dast-report" -D tm-inputs/dast 2>/dev/null || true
           fi
           if [ -n "$MCP_ID" ]; then
-            gh run download "$MCP_ID" -n "node-goat-mcp-triage-report" -D tm-inputs/mcp 2>/dev/null || true
+            gh run download "$MCP_ID" -n "node-goat-daily-engineering-triage" -D tm-inputs/mcp 2>/dev/null || true
           fi
 
       - name: Evaluate Threat Model Against Current Repo State & Live Findings
@@ -252,7 +252,8 @@ jobs:
                   if fpath:
                       item["primary_file"] = fpath
 
-              rc_key = f"[{sev} | {svc}] {ftitle}"
+              safe_title = ftitle.replace("|", "/")
+              rc_key = f"[{sev} - {svc}] {safe_title}"
               item["root_causes"][rc_key] = item["root_causes"].get(rc_key, 0) + cnt
 
           for s in signals:
@@ -367,9 +368,12 @@ jobs:
           sev_to_lvl = {"Critical": "error", "High": "error", "Medium": "warning", "Low": "note"}
 
           for label, item in active_cards:
-              top_rc = "; ".join(f"{k} (x{v})" for k, v in sorted(item["root_causes"].items(), key=lambda x: -x[1])[:3])
+              top_rc = "; ".join(
+                  f"{k} (x{v})" for k, v in sorted(item["root_causes"].items(), key=lambda x: -x[1])[:3]
+              ).replace("|", "/")
+              mit_safe = item["mitigation"].replace("|", "/")
               summary_lines.append(
-                  f"| `{label}` | **{item['stride']}** | {item['title']} (`{item['target_name']}`) | **{item['highest_sev']}** ({item['signal_count']}) | {top_rc} | {item['mitigation']} |"
+                  f"| `{label}` | **{item['stride']}** | {item['title']} (`{item['target_name']}`) | **{item['highest_sev']}** ({item['signal_count']}) | {top_rc} | {mit_safe} |"
               )
               rid = f"stride/{item['target_id']}-{item['stride'].lower().replace(' ', '-')}"
               tags = ["security", "threat-model", "stride"]
