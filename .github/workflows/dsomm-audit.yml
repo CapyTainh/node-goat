@@ -59,8 +59,8 @@ jobs:
               }
             }
 
-      - name: Install PDF report dependencies
-        run: pip install --quiet fpdf2 matplotlib numpy
+      - name: Install heatmap chart dependencies
+        run: pip install --quiet matplotlib numpy
 
       - name: Restore prior DSOMM audit history
         uses: actions/github-script@v7
@@ -112,12 +112,14 @@ jobs:
           path: dsomm-history/dsomm-history.json
           retention-days: 90
 
-      - name: Upload DSOMM Maturity Audit PDF & Evidence Artifact
+      - name: Upload DSOMM Maturity Import YAML, Heatmap & Evidence Artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: node-goat-dsomm-maturity-audit
           path: |
+            dsomm-audit-out/dsomm-import.yaml
             dsomm-audit-out/dsomm-matrix-evidence.json
-            dsomm-audit-out/dsomm-repository-maturity-audit.pdf
+            dsomm-audit-out/dsomm-circular-heatmap.png
+            dsomm-audit-out/job-summary.md
           retention-days: 90
