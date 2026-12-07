@@ -182,6 +182,9 @@ def _severity_from_sarif(level: str, sec_sev: Any) -> str:
         return {"error": "High", "warning": "Medium", "note": "Low"}.get(level, "Medium")
 
 
+MANIFEST_AND_LOCKFILE_NAMES = LOCKFILE_FILENAMES | {"package.json", "pyproject.toml"}
+
+
 def _discover_repo_lockfiles(repo_dir: Path | None) -> list[str]:
     if not repo_dir or not repo_dir.exists():
         return []
@@ -190,7 +193,7 @@ def _discover_repo_lockfiles(repo_dir: Path | None) -> list[str]:
     for root, dirs, files in os.walk(repo_dir):
         dirs[:] = [d for d in dirs if d not in skip_dirs]
         for fname in files:
-            if fname in LOCKFILE_FILENAMES:
+            if fname in MANIFEST_AND_LOCKFILE_NAMES:
                 found.append(os.path.relpath(os.path.join(root, fname), repo_dir).replace("\\", "/"))
     return sorted(set(found))
 
@@ -1391,7 +1394,7 @@ def export_mcp_correlated_sarif(triaged_findings: list[dict[str, Any]], out_path
 DOMAIN_SUBDIM_MAP = {
     "Static_Depth_Apps": ["Static depth for applications"],
     "Static_Depth_Infra": ["Static depth for infrastructure", "Infrastructure Hardening"],
-    "Dynamic_Depth_Apps": ["Dynamic depth for applications", "Application Hardening"],
+    "Dynamic_Depth_Apps": ["Dynamic depth for applications"],
     "Dynamic_Depth_Container": ["Dynamic depth for infrastructure"],
     "Patch_Management_SCA": ["Patch Management", "Deployment"],
     "Build_And_Source_Control": ["Build", "Development and Source Control"],
@@ -1413,7 +1416,7 @@ def compute_dsomm_scores(
     domain_meta = [
         ("Static_Depth_Apps", "code-layer", "CodeQL / Semgrep SAST + gated static app checks"),
         ("Static_Depth_Infra", "iac-cicd-layer", "Checkov IaC & Dockerfile hardening checks"),
-        ("Dynamic_Depth_Apps", "runtime-layer", "OWASP ZAP DAST + runtime app hardening"),
+        ("Dynamic_Depth_Apps", "runtime-layer", "OWASP ZAP DAST runtime scanning"),
         ("Dynamic_Depth_Container", "container-layer", "Stage 2 exposed service & port probing"),
         ("Patch_Management_SCA", "dependency-layer", "Trivy FS SCA, SBOM & patch policy"),
         ("Build_And_Source_Control", "governance-posture", "CI/CD build & GitHub source control guardrails"),
@@ -1431,16 +1434,19 @@ def compute_dsomm_scores(
         applicable_subs = [s for s in mapped_subs if s.get("verified_level") != "N/A"]
 
         if applicable_subs:
-            ratios: list[float] = []
-            gated_levels: list[int] = []
+            sub_scores: list[float] = []
+            display_levels: list[int] = []
             for s in applicable_subs:
                 v_lvl = int(s.get("verified_level") or 0)
-                max_possible = max((int(a["level"]) for a in s["activities"] if not a.get("na")), default=1)
-                ratios.append(min(v_lvl / max(max_possible, 1), 1.0))
-                gated_levels.append(v_lvl)
-            score = round((sum(ratios) / len(ratios)) * 100.0, 1)
-            lvl = min(gated_levels)
-            status = f"L{lvl} (Gated)"
+                active_acts = [a for a in s["activities"] if not a.get("na")]
+                max_possible = max((int(a["level"]) for a in active_acts), default=1)
+                comp_ratio = sum(1 for a in active_acts if a["compliant"]) / max(len(active_acts), 1)
+                gated_ratio = min(v_lvl / max(max_possible, 1), 1.0)
+                sub_scores.append((0.70 * gated_ratio + 0.30 * comp_ratio) * 100.0)
+                display_levels.append(v_lvl if v_lvl > 0 else (1 if comp_ratio >= 0.5 else 0))
+            score = round(sum(sub_scores) / len(sub_scores), 1)
+            lvl = round(sum(display_levels) / len(display_levels))
+            status = f"L{lvl}"
         else:
             score, lvl, status = 0.0, 0, "N/A"
 
