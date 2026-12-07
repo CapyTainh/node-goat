@@ -1525,8 +1525,12 @@ def _apply_sequential_level_gate(
                 act["credit_held"] = True
                 act["blocked_by_level"] = first_blocker_level
 
-        sub["verified_level"] = verified_level
-        sub["blocked_by_level"] = first_blocker_level
+        if all(a["na"] for a in acts):
+            sub["verified_level"] = "N/A"
+            sub["blocked_by_level"] = None
+        else:
+            sub["verified_level"] = verified_level
+            sub["blocked_by_level"] = first_blocker_level
 
     return catalog
 
@@ -2249,7 +2253,7 @@ def generate_job_summary_markdown(
             f"| **OpenSSF Scorecard Governance** | {'✓' if gov.get('total_checks', 0) > 0 else '—'} | `{gov.get('passed_checks', 0)}/{gov.get('total_checks', 0)}` checks passed (`{gov.get('failed_checks', 0)}` policy gaps) |",
             f"| **Active Security Scanners** | ✓ | SAST (`{sast_label}`), SCA/SBOM (`Trivy`: {', '.join(sca_targets) or 'image'}), Secrets (`Trivy`), IaC (`Checkov`), DAST (`OWASP ZAP`), STRIDE (`On-Demand`) |",
             f"| **SLA & Remediation Health** | {'✓' if sla.get('sla_breached_total', 0) == 0 else '✗'} | {sla_str} |",
-            f"| **DSOMM Repo Sub-Dimension Coverage** | **{verified_acts}/{total_acts}** | **{verified_acts} ✓ Verified** (ready for DSOMM UI) · **{gap_acts} ✗ Next-Level Gaps** |",
+            f"| **DSOMM Repo Sub-Dimension Coverage** | **{verified_acts}/{total_acts}** | **{verified_acts} ✓ Verified** (ready for DSOMM UI) · **{na_acts} N/A** · **{gap_acts} ✗ Next-Level Gaps** |",
             "",
             "### 2. Covered DSOMM Sub-Dimensions Matrix (`✓` Verified Evidence & `✗` Next-Level Roadmap)",
             "",
@@ -2257,9 +2261,12 @@ def generate_job_summary_markdown(
 
         for sub in subdomain_catalog:
             v_lvl = sub.get("verified_level", 0)
-            b_lvl = sub.get("blocked_by_level")
-            gate_note = f" — gated at L{b_lvl}" if b_lvl is not None else ""
-            max_lvl = f"Level {v_lvl}{gate_note}"
+            if v_lvl == "N/A":
+                max_lvl = "N/A (Not Applicable to Repository)"
+            else:
+                b_lvl = sub.get("blocked_by_level")
+                gate_note = f" — gated at L{b_lvl}" if b_lvl is not None else ""
+                max_lvl = f"Level {v_lvl}{gate_note}"
             lines.extend([
                 f"#### {sub['dimension']} → {sub['sub_dimension']} *(Verified Maturity: {max_lvl})*",
                 "| Level | DSOMM Activity (`DSOMM - Activities.xlsx`) | Status | Copy-Paste Evidence (`✓`), `N/A` Reason, or Next-Level Requirement (`✗`) |",
