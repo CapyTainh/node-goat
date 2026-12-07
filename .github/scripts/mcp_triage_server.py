@@ -220,6 +220,45 @@ def _fetch_default_branch(repo_slug: str, gh_token: str) -> str:
         return "main"
 
 
+AI_RULE_FILES = (
+    "CLAUDE.md",
+    "AGENTS.md",
+    ".github/copilot-instructions.md",
+    ".cursorrules",
+    ".gemini/GEMINI.md",
+    "GEMINI.md",
+)
+
+AI_SDK_MARKERS = (
+    "openai", "anthropic", "langchain", "google-genai", "google-generativeai",
+    "@google/generative-ai", "@anthropic-ai/sdk", "llama-index", "llamaindex",
+    "crewai", "autogen", "mcp",
+)
+
+
+def _parse_simple_yaml_mapping(text: str) -> dict[str, str]:
+    """Parses flat `key: value` or `Activity Name: "reason/evidence"` YAML files without requiring PyYAML."""
+    try:
+        import yaml  # type: ignore
+        loaded = yaml.safe_load(text)
+        if isinstance(loaded, dict):
+            return {str(k).strip(): str(v).strip() for k, v in loaded.items() if v is not None}
+    except Exception:
+        pass
+
+    result: dict[str, str] = {}
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        k_clean = k.strip().strip('"').strip("'")
+        v_clean = v.strip().strip('"').strip("'")
+        if k_clean and v_clean:
+            result[k_clean] = v_clean
+    return result
+
+
 def _inspect_repo_and_github_controls(repo_dir: Path | None, repo_slug: str = "", gh_token: str = "") -> dict[str, Any]:
     default_branch = _fetch_default_branch(repo_slug, gh_token)
     info: dict[str, Any] = {
@@ -227,14 +266,23 @@ def _inspect_repo_and_github_controls(repo_dir: Path | None, repo_slug: str = ""
         "has_gitignore": False,
         "has_security_policy": False,
         "has_dependabot": False,
+        "has_min_release_age": False,
         "has_dockerfile": False,
         "dockerfile_non_root": False,
         "dockerfile_healthcheck": False,
         "human_threat_models": [],
+        "ai_rule_files": [],
+        "ai_rules_have_step_mapping": False,
+        "has_ai_runtime_sdks": False,
+        "detected_ai_sdks": [],
+        "dsomm_na_overrides": {},
+        "dsomm_org_attestations": {},
         "branch_protected": False,
         "require_pr_reviews": False,
         "require_status_checks": False,
+        "dismiss_stale_reviews": False,
         "block_force_pushes": False,
+        "secret_push_protection": False,
         "scheduled_runs_completed": 0,
         "closed_alerts_count": 0,
     }
@@ -242,10 +290,16 @@ def _inspect_repo_and_github_controls(repo_dir: Path | None, repo_slug: str = ""
     if repo_dir and repo_dir.exists():
         info["has_gitignore"] = (repo_dir / ".gitignore").is_file()
         info["has_security_policy"] = any((repo_dir / p).is_file() for p in ("SECURITY.md", ".github/SECURITY.md", "docs/SECURITY.md"))
-        info["has_dependabot"] = any(
-            (repo_dir / p).is_file()
-            for p in (".github/dependabot.yml", ".github/dependabot.yaml", "renovate.json", ".github/renovate.json")
-        )
+
+        dep_files = (".github/dependabot.yml", ".github/dependabot.yaml", "renovate.json", ".github/renovate.json")
+        for rel_p in dep_files:
+            dp = repo_dir / rel_p
+            if dp.is_file():
+                info["has_dependabot"] = True
+                d_txt = dp.read_text(encoding="utf-8", errors="ignore").lower()
+                if "cooldown" in d_txt or "minimumreleaseage" in d_txt or "stabilitydays" in d_txt:
+                    info["has_min_release_age"] = True
+
         dockerfile = repo_dir / "Dockerfile"
         if dockerfile.is_file():
             info["has_dockerfile"] = True
@@ -268,7 +322,44 @@ def _inspect_repo_and_github_controls(repo_dir: Path | None, repo_slug: str = ""
                         tm_files.append(os.path.relpath(os.path.join(root, fname), repo_dir).replace("\\", "/"))
         info["human_threat_models"] = sorted(tm_files)
 
+        found_ai_rules: list[str] = []
+        for rf in AI_RULE_FILES:
+            rpath = repo_dir / rf
+            if rpath.is_file():
+                found_ai_rules.append(rf)
+                rtxt = rpath.read_text(encoding="utf-8", errors="ignore").lower()
+                if any(k in rtxt for k in ("threat-model", "review", "plan", "workflow", "checklist")):
+                    info["ai_rules_have_step_mapping"] = True
+        info["ai_rule_files"] = found_ai_rules
+
+        detected_sdks: set[str] = set()
+        for mf in ("package.json", "requirements.txt", "pyproject.toml", "composer.json"):
+            mpath = repo_dir / mf
+            if mpath.is_file():
+                mtxt = mpath.read_text(encoding="utf-8", errors="ignore").lower()
+                for sdk in AI_SDK_MARKERS:
+                    if re.search(rf"(?<![a-z0-9_-]){re.escape(sdk)}(?![a-z0-9_-])", mtxt):
+                        detected_sdks.add(sdk)
+        info["detected_ai_sdks"] = sorted(detected_sdks)
+        info["has_ai_runtime_sdks"] = len(detected_sdks) > 0
+
+        ov_path = repo_dir / ".github" / "dsomm-overrides.yml"
+        if ov_path.is_file():
+            info["dsomm_na_overrides"] = _parse_simple_yaml_mapping(ov_path.read_text(encoding="utf-8", errors="ignore"))
+
+        att_path = repo_dir / ".github" / "dsomm-attestations.yml"
+        if att_path.is_file():
+            info["dsomm_org_attestations"] = _parse_simple_yaml_mapping(att_path.read_text(encoding="utf-8", errors="ignore"))
+
     if repo_slug and gh_token:
+        try:
+            repo_meta = _gh_request_json(f"https://api.github.com/repos/{repo_slug}", gh_token, timeout=10)
+            sec_analysis = repo_meta.get("security_and_analysis") or {}
+            push_prot = sec_analysis.get("secret_scanning_push_protection") or {}
+            info["secret_push_protection"] = (push_prot.get("status") == "enabled")
+        except Exception:
+            pass
+
         # 1. Classic Branch Protection
         try:
             bp = _gh_request_json(
@@ -278,7 +369,9 @@ def _inspect_repo_and_github_controls(repo_dir: Path | None, repo_slug: str = ""
             )
             if isinstance(bp, dict):
                 info["branch_protected"] = True
-                info["require_pr_reviews"] = bool(bp.get("required_pull_request_reviews"))
+                pr_rev = bp.get("required_pull_request_reviews") or {}
+                info["require_pr_reviews"] = bool(pr_rev)
+                info["dismiss_stale_reviews"] = bool(pr_rev.get("dismiss_stale_reviews"))
                 info["require_status_checks"] = bool(bp.get("required_status_checks"))
                 allow_force = (bp.get("allow_force_pushes") or {}).get("enabled")
                 info["block_force_pushes"] = (allow_force is False) or (allow_force is None)
@@ -296,8 +389,11 @@ def _inspect_repo_and_github_controls(repo_dir: Path | None, repo_slug: str = ""
                 info["branch_protected"] = True
                 for rule in rules:
                     rtype = rule.get("type") or ""
+                    params = rule.get("parameters") or {}
                     if rtype == "pull_request":
                         info["require_pr_reviews"] = True
+                        if params.get("dismiss_stale_reviews_on_push"):
+                            info["dismiss_stale_reviews"] = True
                     elif rtype == "required_status_checks":
                         info["require_status_checks"] = True
                     elif rtype == "non_fast_forward":
@@ -1384,6 +1480,57 @@ def compute_dsomm_scores(triage_summary: dict[str, Any], gov_summary: dict[str, 
     }
 
 
+def _apply_sequential_level_gate(
+    catalog: list[dict[str, Any]],
+    na_overrides: dict[str, str],
+) -> list[dict[str, Any]]:
+    """
+    Sorts activities strictly ascending by level (L1 -> L5), applies `.github/dsomm-overrides.yml`
+    N/A explanations, and enforces OWASP DSOMM sequential level gating:
+    a sub-dimension cannot advance to Level L unless ALL activities at Level <= L are `✓` or `N/A`.
+    """
+    na_lookup = {k.lower(): v for k, v in na_overrides.items()}
+
+    for sub in catalog:
+        acts = sorted(sub["activities"], key=lambda a: (int(a["level"]), a["activity"]))
+        sub["activities"] = acts
+
+        for act in acts:
+            act.setdefault("na", False)
+            act.setdefault("na_reason", "")
+            act.setdefault("credit_held", False)
+            act.setdefault("blocked_by_level", None)
+
+            ov_reason = na_lookup.get(act["activity"].lower()) or na_lookup.get(
+                f"{sub['sub_dimension']} > {act['activity']}".lower()
+            )
+            if ov_reason and not act["compliant"]:
+                act["na"] = True
+                act["na_reason"] = ov_reason
+
+        levels_present = sorted({int(a["level"]) for a in acts})
+        verified_level = 0
+        first_blocker_level: int | None = None
+
+        for lvl in levels_present:
+            lvl_acts = [a for a in acts if int(a["level"]) == lvl]
+            all_satisfied = all(a["compliant"] or a["na"] for a in lvl_acts)
+            if first_blocker_level is None and all_satisfied:
+                verified_level = lvl
+            elif first_blocker_level is None and not all_satisfied:
+                first_blocker_level = lvl
+
+        for act in acts:
+            if first_blocker_level is not None and int(act["level"]) > first_blocker_level and act["compliant"]:
+                act["credit_held"] = True
+                act["blocked_by_level"] = first_blocker_level
+
+        sub["verified_level"] = verified_level
+        sub["blocked_by_level"] = first_blocker_level
+
+    return catalog
+
+
 def build_dsomm_subdomain_catalog(
     repo_name: str,
     triage: dict[str, Any],
@@ -1392,9 +1539,9 @@ def build_dsomm_subdomain_catalog(
     repo_controls: dict[str, Any],
 ) -> list[dict[str, Any]]:
     """
-    Single source of truth for OWASP DSOMM repository-covered Sub-Dimensions (aligned with
-    'DSOMM - Activities (1).xlsx'): pairs compliant levels (✓ + copy-paste evidence for the
-    DSOMM web app) with unachieved next levels (✗ + short description of what is needed).
+    Complete 54-activity repository-verifiable OWASP DSOMM catalog (aligned with
+    'DSOMM - Activities.xlsx', including repo-level Agentic AI checks), ordered strictly
+    by Level (L1 -> L5) and evaluated with Sequential Level Gating + N/A override support.
     """
     today = dt.date.today().isoformat()
     lcomp = triage.get("layer_comparison") or {}
@@ -1412,21 +1559,32 @@ def build_dsomm_subdomain_catalog(
     pr_review_ok = repo_controls.get("require_pr_reviews", False) or bool((gov_checks.get("CodeReviewID") or {}).get("passed"))
     status_checks_ok = repo_controls.get("require_status_checks", False) or branch_prot_ok
     block_force_ok = repo_controls.get("block_force_pushes", False) or branch_prot_ok
+    dismiss_stale_ok = repo_controls.get("dismiss_stale_reviews", False)
+    secret_push_ok = repo_controls.get("secret_push_protection", False)
     pinned_ok = bool((gov_checks.get("PinnedDependenciesID") or {}).get("passed"))
     dep_tool_ok = repo_controls.get("has_dependabot", False) or bool((gov_checks.get("DependencyUpdateToolID") or {}).get("passed"))
+    min_age_ok = repo_controls.get("has_min_release_age", False)
     sec_policy_ok = repo_controls.get("has_security_policy", False) or bool((gov_checks.get("SecurityPolicyID") or {}).get("passed"))
     non_root_ok = repo_controls.get("dockerfile_non_root", False) and not any(
         f.get("rule_id") in ("CKV_DOCKER_3", "CKV_DOCKER_8") for f in triage["findings"]
     )
     headers_ok = has_dast and not any(f.get("passive_header") for f in triage["findings"] if f["layer"] == "runtime-layer")
+    xss_findings = sum(1 for f in triage["findings"] if str(f.get("cwe") or "") == "79")
+    sqli_findings = sum(1 for f in triage["findings"] if str(f.get("cwe") or "") in ("89", "943"))
     kev_count = sum(1 for f in triage["findings"] if f.get("in_kev"))
+    malware_count = sum(1 for f in triage["findings"] if f.get("malware"))
     secrets_count = sum(1 for f in triage["findings"] if "SECRET" in (f.get("rule_id") or "").upper() or f.get("cwe") == "798")
     human_tms = repo_controls.get("human_threat_models") or []
     sched_runs = repo_controls.get("scheduled_runs_completed", 0)
     closed_alerts = repo_controls.get("closed_alerts_count", 0)
     default_branch = repo_controls.get("default_branch") or "main"
+    breached_by_prio = sla.get("sla_breached_by_priority") or {}
+    p2_sla_breaches = int(breached_by_prio.get("P2", 0))
+    ai_rule_files = repo_controls.get("ai_rule_files") or []
+    has_ai_runtime = repo_controls.get("has_ai_runtime_sdks", False)
+    ai_sdks = repo_controls.get("detected_ai_sdks") or []
 
-    return [
+    raw_catalog = [
         {
             "dimension": "Build and Deployment",
             "sub_dimension": "Build",
@@ -1476,7 +1634,7 @@ def build_dsomm_subdomain_catalog(
                     "level": 1,
                     "activity": "Inventory of production components",
                     "compliant": True,
-                    "evidence": f"[{today}] CycloneDX SBOM + Trivy BFS dependency graph catalogs direct and transitive components ({', '.join(sca_targets) or 'container image'}).",
+                    "evidence": f"[{today}] CycloneDX SBOM + Trivy BFS dependency graph catalogs production components ({', '.join(sca_targets) or 'container image'}).",
                     "next_step": "",
                 },
                 {
@@ -1485,6 +1643,13 @@ def build_dsomm_subdomain_catalog(
                     "compliant": (secrets_count == 0),
                     "evidence": f"[{today}] Runtime secrets injected via GitHub Encrypted Secrets with zero hardcoded repository secrets detected.",
                     "next_step": f"Remove {secrets_count} hardcoded secret signal(s) from repository files and move them to GitHub Secrets.",
+                },
+                {
+                    "level": 3,
+                    "activity": "Inventory of production dependencies",
+                    "compliant": has_sca,
+                    "evidence": f"[{today}] Trivy FS lockfile parser & CycloneDX SBOM record exact direct and transitive dependency versions ({', '.join(sca_targets) or 'manifests'}).",
+                    "next_step": "Commit deterministic lockfiles so Trivy FS can inventory all production dependency versions.",
                 },
             ],
         },
@@ -1505,6 +1670,13 @@ def build_dsomm_subdomain_catalog(
                     "compliant": dep_tool_ok,
                     "evidence": f"[{today}] Automated dependency update config (.github/dependabot.yml / Renovate) active on {repo_name}.",
                     "next_step": "Add .github/dependabot.yml or renovate.json to open automated dependency update PRs.",
+                },
+                {
+                    "level": 2,
+                    "activity": "Minimum release age",
+                    "compliant": min_age_ok,
+                    "evidence": f"[{today}] Dependabot cooldown / Renovate minimumReleaseAge configured to block newly published supply-chain backdoors.",
+                    "next_step": "Configure `cooldown` in `.github/dependabot.yml` or `minimumReleaseAge` in `renovate.json`.",
                 },
                 {
                     "level": 2,
@@ -1544,6 +1716,20 @@ def build_dsomm_subdomain_catalog(
             "sub_dimension": "Application Hardening",
             "activities": [
                 {
+                    "level": 1,
+                    "activity": "Context-aware output encoding",
+                    "compliant": (xss_findings == 0),
+                    "evidence": f"[{today}] SAST ({sast_label}) & OWASP ZAP DAST confirmed 0 open CWE-79 Cross-Site Scripting (XSS) defects.",
+                    "next_step": f"Remediate {xss_findings} open CWE-79 (XSS) finding(s) using context-aware output encoding.",
+                },
+                {
+                    "level": 1,
+                    "activity": "Parametrization",
+                    "compliant": (sqli_findings == 0),
+                    "evidence": f"[{today}] SAST ({sast_label}) & OWASP ZAP DAST confirmed 0 open CWE-89/CWE-943 injection defects.",
+                    "next_step": f"Replace string-concatenated queries in {sqli_findings} open CWE-89/943 finding(s) with parameterized prepared statements.",
+                },
+                {
                     "level": 2,
                     "activity": "Containers are running as non-root",
                     "compliant": bool(has_container and non_root_ok),
@@ -1574,7 +1760,7 @@ def build_dsomm_subdomain_catalog(
                     "level": 2,
                     "activity": "Require a PR before merging",
                     "compliant": bool(branch_prot_ok or pr_review_ok),
-                    "evidence": f"[{today}] GitHub Branch Protection on '{default_branch}' requires pull request reviews before merging.",
+                    "evidence": f"[{today}] GitHub Branch Protection / Ruleset on '{default_branch}' requires pull request reviews before merging.",
                     "next_step": f"Enable branch protection on '{default_branch}' requiring pull request reviews before merging.",
                 },
                 {
@@ -1582,7 +1768,21 @@ def build_dsomm_subdomain_catalog(
                     "activity": "Block force pushes",
                     "compliant": bool(block_force_ok),
                     "evidence": f"[{today}] Force pushes blocked on protected branch '{default_branch}'.",
-                    "next_step": f"Disable force pushes on '{default_branch}' in GitHub branch protection settings.",
+                    "next_step": f"Disable force pushes on '{default_branch}' in GitHub branch protection or ruleset settings.",
+                },
+                {
+                    "level": 3,
+                    "activity": "Block pushes containing secrets",
+                    "compliant": secret_push_ok,
+                    "evidence": f"[{today}] GitHub Secret Scanning Push Protection is enabled on {repo_name}.",
+                    "next_step": "Enable GitHub Secret Scanning Push Protection under Repository Settings -> Code security.",
+                },
+                {
+                    "level": 3,
+                    "activity": "Dismiss stale PR approvals",
+                    "compliant": dismiss_stale_ok,
+                    "evidence": f"[{today}] Branch protection / ruleset automatically dismisses stale PR approvals when new commits are pushed.",
+                    "next_step": "Enable 'Dismiss stale pull request approvals when new commits are pushed' in branch protection.",
                 },
                 {
                     "level": 3,
@@ -1626,6 +1826,13 @@ def build_dsomm_subdomain_catalog(
             "activities": [
                 {
                     "level": 2,
+                    "activity": "Number of vulnerabilities/severity",
+                    "compliant": True,
+                    "evidence": f"[{today}] Automated triage aggregates vulnerability counts by severity (Critical: {triage['severity_breakdown']['Critical']}, High: {triage['severity_breakdown']['High']}, Medium: {triage['severity_breakdown']['Medium']}, Low: {triage['severity_breakdown']['Low']}).",
+                    "next_step": "",
+                },
+                {
+                    "level": 2,
                     "activity": "Number of vulnerabilities/severity/layer",
                     "compliant": True,
                     "evidence": f"[{today}] Automated telemetry tracks vulnerabilities by severity across SAST, SCA, Container, IaC, and DAST layers.",
@@ -1643,6 +1850,13 @@ def build_dsomm_subdomain_catalog(
                     "activity": "Generation of response statistics",
                     "compliant": True,
                     "evidence": f"[{today}] Persistent `dsomm-history.json` tracks maturity deltas and SLA compliance trends across audit runs.",
+                    "next_step": "",
+                },
+                {
+                    "level": 3,
+                    "activity": "SLA per criticality",
+                    "compliant": True,
+                    "evidence": f"[{today}] Priority-based remediation SLAs enforced in MCP gate (P0: 3d, P1: 14d, P2: 30d, P3: 90d).",
                     "next_step": "",
                 },
             ],
@@ -1671,6 +1885,27 @@ def build_dsomm_subdomain_catalog(
                     "compliant": True,
                     "evidence": f"[{today}] Cross-layer SAST + DAST CWE/route correlation & BFS Direct vs. Transitive dependency tree filtering active.",
                     "next_step": "",
+                },
+                {
+                    "level": 2,
+                    "activity": "Simple visualization of defects",
+                    "compliant": True,
+                    "evidence": f"[{today}] GitHub Code Scanning dashboard, Stage 3 Top-15 Markdown tables, and DSOMM circular heatmap PNG visualize defects.",
+                    "next_step": "",
+                },
+                {
+                    "level": 3,
+                    "activity": "Fix based on accessibility",
+                    "compliant": True,
+                    "evidence": f"[{today}] Internet-facing DAST endpoint-to-route matching (`exact_route_match`) + CISA KEV/EPSS scoring prioritize exposed defects.",
+                    "next_step": "",
+                },
+                {
+                    "level": 3,
+                    "activity": "Treatment of defects with medium severity",
+                    "compliant": (p2_sla_breaches == 0),
+                    "evidence": f"[{today}] Zero P2 (Medium) alerts exceeding the 30-day SLA in {repo_name}.",
+                    "next_step": f"Remediate {p2_sla_breaches} P2 (Medium) alert(s) that exceeded the 30-day SLA.",
                 },
                 {
                     "level": 3,
@@ -1720,6 +1955,13 @@ def build_dsomm_subdomain_catalog(
             "activities": [
                 {
                     "level": 2,
+                    "activity": "Exploit likelihood estimation",
+                    "compliant": True,
+                    "evidence": f"[{today}] Automated CISA KEV + FIRST EPSS exploitability enrichment active for all detected CVEs.",
+                    "next_step": "",
+                },
+                {
+                    "level": 2,
                     "activity": "Software Composition Analysis (server side)",
                     "compliant": has_sca,
                     "evidence": f"[{today}] Trivy FS & GitHub Dependency Graph analyze direct and transitive dependencies ({', '.join(sca_targets) or 'repo manifests'}).",
@@ -1727,10 +1969,17 @@ def build_dsomm_subdomain_catalog(
                 },
                 {
                     "level": 2,
-                    "activity": "Exploit likelihood estimation",
-                    "compliant": True,
-                    "evidence": f"[{today}] Automated CISA KEV + FIRST EPSS exploitability enrichment active for all detected CVEs.",
-                    "next_step": "",
+                    "activity": "Test for Time to Patch",
+                    "compliant": bool(sla.get("connected")),
+                    "evidence": f"[{today}] GitHub Code Scanning API tracks open alert age ({sla.get('avg_age_days', 0.0)}d avg) and {closed_alerts} remediated alerts.",
+                    "next_step": "Connect GitHub Code Scanning API token to measure Time to Patch across open/closed alerts.",
+                },
+                {
+                    "level": 3,
+                    "activity": "Test for compromised components",
+                    "compliant": (malware_count == 0),
+                    "evidence": f"[{today}] Trivy FS OSV malware advisory check (`MAL-*`) active with 0 compromised packages detected.",
+                    "next_step": f"Remove {malware_count} confirmed malicious package(s) (`MAL-*`) immediately and rotate credentials.",
                 },
                 {
                     "level": 4,
@@ -1740,7 +1989,7 @@ def build_dsomm_subdomain_catalog(
                     "next_step": "",
                 },
                 {
-                    "level": 5,
+                    "level": 4,
                     "activity": "Usage of multiple analyzers",
                     "compliant": False,
                     "evidence": "",
@@ -1754,16 +2003,16 @@ def build_dsomm_subdomain_catalog(
             "activities": [
                 {
                     "level": 1,
-                    "activity": "Test for stored secrets in code",
+                    "activity": "Test for stored secrets in build artifacts",
                     "compliant": True,
-                    "evidence": f"[{today}] Trivy secret scanner audits repository source files on every PR and 8h schedule.",
+                    "evidence": f"[{today}] Trivy container image scanner inspects built image layers for embedded credentials/keys.",
                     "next_step": "",
                 },
                 {
                     "level": 1,
-                    "activity": "Test for stored secrets in build artifacts",
+                    "activity": "Test for stored secrets in code",
                     "compliant": True,
-                    "evidence": f"[{today}] Trivy container image scanner inspects built image layers for embedded credentials/keys.",
+                    "evidence": f"[{today}] Trivy secret scanner audits repository source files on every PR and 8h schedule.",
                     "next_step": "",
                 },
                 {
@@ -1772,6 +2021,27 @@ def build_dsomm_subdomain_catalog(
                     "compliant": True,
                     "evidence": f"[{today}] Checkov statically audits Dockerfiles, GitHub Actions workflows, and IaC configurations.",
                     "next_step": "",
+                },
+                {
+                    "level": 2,
+                    "activity": "Test the definition of virtualized environments",
+                    "compliant": has_container,
+                    "evidence": f"[{today}] Checkov validates Dockerfile security posture (non-root USER, HEALTHCHECK, base image hygiene).",
+                    "next_step": "Add a Dockerfile so Checkov can validate container definition hardening.",
+                },
+                {
+                    "level": 3,
+                    "activity": "Test for malware",
+                    "compliant": bool(has_container and malware_count == 0),
+                    "evidence": f"[{today}] Trivy container image scanner checks built image packages against OSV malware advisories (`MAL-*`).",
+                    "next_step": "Enable container image scanning and ensure 0 malicious packages exist in built images.",
+                },
+                {
+                    "level": 4,
+                    "activity": "Test of infrastructure components for known vulnerabilities",
+                    "compliant": has_container,
+                    "evidence": f"[{today}] Trivy container image scan (`trivy-image-results.json`) audits OS and runtime packages for CRITICAL/HIGH CVEs.",
+                    "next_step": "Add a Dockerfile so Trivy can scan container OS/infrastructure components for known CVEs.",
                 },
             ],
         },
@@ -1795,7 +2065,53 @@ def build_dsomm_subdomain_catalog(
                 },
             ],
         },
+        {
+            "dimension": "Agentic AI",
+            "sub_dimension": "Guidance",
+            "activities": [
+                {
+                    "level": 1,
+                    "activity": "Static load of security rules",
+                    "compliant": bool(ai_rule_files),
+                    "evidence": f"[{today}] Repository AI instruction file(s) detected ({', '.join(ai_rule_files)}) providing baseline secure coding guidance.",
+                    "next_step": "Add `CLAUDE.md`, `AGENTS.md`, or `.github/copilot-instructions.md` with baseline secure coding rules for AI assistants.",
+                },
+                {
+                    "level": 2,
+                    "activity": "Instructed load of security rules",
+                    "compliant": bool(ai_rule_files and repo_controls.get("ai_rules_have_step_mapping")),
+                    "evidence": f"[{today}] AI instruction file ({', '.join(ai_rule_files)}) maps workflow steps (planning/review/threat-model) to security artifacts.",
+                    "next_step": "Document step-to-artifact workflow rules (e.g. threat model & review checklist loading) inside `CLAUDE.md` / `AGENTS.md`.",
+                },
+            ],
+        },
+        {
+            "dimension": "Agentic AI",
+            "sub_dimension": "Data Protection",
+            "activities": [
+                {
+                    "level": 3,
+                    "activity": "Input validation for AI systems",
+                    "compliant": False,
+                    "na": (not has_ai_runtime),
+                    "na_reason": "No AI/LLM runtime SDKs detected in repository manifests (non-AI application).",
+                    "evidence": f"[{today}] Prompt injection input validation guardrails verified for detected AI SDKs ({', '.join(ai_sdks)}).",
+                    "next_step": "Implement prompt/context input validation guardrails for AI model calls.",
+                },
+                {
+                    "level": 4,
+                    "activity": "Secure output handling in AI applications",
+                    "compliant": False,
+                    "na": (not has_ai_runtime),
+                    "na_reason": "No AI/LLM runtime SDKs detected in repository manifests (non-AI application).",
+                    "evidence": f"[{today}] Strict output encoding/sanitization verified for AI responses ({', '.join(ai_sdks)}).",
+                    "next_step": "Sanitize and schema-validate AI model outputs before rendering or executing tool calls.",
+                },
+            ],
+        },
     ]
+
+    return _apply_sequential_level_gate(raw_catalog, repo_controls.get("dsomm_na_overrides") or {})
 
 
 def _update_dsomm_history(history_dir: Path | None, repo_name: str, triage: dict[str, Any], maturity: dict[str, Any], gov_summary: dict[str, Any]) -> dict[str, Any]:
@@ -1903,7 +2219,9 @@ def generate_job_summary_markdown(
         today = dt.date.today().isoformat()
         total_acts = sum(len(s["activities"]) for s in subdomain_catalog)
         verified_acts = sum(1 for s in subdomain_catalog for a in s["activities"] if a["compliant"])
-        gap_acts = total_acts - verified_acts
+        na_acts = sum(1 for s in subdomain_catalog for a in s["activities"] if a.get("na"))
+        gap_acts = total_acts - verified_acts - na_acts
+        org_attestations = repo_controls.get("dsomm_org_attestations") or {}
         sast_tools = sorted({f["tool"] for f in triage["findings"] if f["layer"] == "code-layer"})
         sast_label = ", ".join(sast_tools) if sast_tools else "CodeQL / Semgrep CE"
 
@@ -1938,16 +2256,21 @@ def generate_job_summary_markdown(
         ]
 
         for sub in subdomain_catalog:
-            achieved = [a["level"] for a in sub["activities"] if a["compliant"]]
-            max_lvl = f"Level {max(achieved)}" if achieved else "Level 0 (None verified)"
+            v_lvl = sub.get("verified_level", 0)
+            b_lvl = sub.get("blocked_by_level")
+            gate_note = f" — gated at L{b_lvl}" if b_lvl is not None else ""
+            max_lvl = f"Level {v_lvl}{gate_note}"
             lines.extend([
-                f"#### {sub['dimension']} → {sub['sub_dimension']} *(Highest Verified: {max_lvl})*",
-                "| Level | DSOMM Activity (`DSOMM - Activities.xlsx`) | Status | Copy-Paste Evidence (`✓`) or Next-Level Requirement (`✗`) |",
+                f"#### {sub['dimension']} → {sub['sub_dimension']} *(Verified Maturity: {max_lvl})*",
+                "| Level | DSOMM Activity (`DSOMM - Activities.xlsx`) | Status | Copy-Paste Evidence (`✓`), `N/A` Reason, or Next-Level Requirement (`✗`) |",
                 "| :---: | :--- | :---: | :--- |",
             ])
             for act in sub["activities"]:
                 if act["compliant"]:
-                    lines.append(f"| L{act['level']} | {act['activity']} | ✓ | {_md_cell(act['evidence'], 210)} |")
+                    held_tag = f" *(Credit held until L{act['blocked_by_level']} is met)*" if act.get("credit_held") else ""
+                    lines.append(f"| L{act['level']} | {act['activity']} | ✓ | {_md_cell(act['evidence'], 210)}{held_tag} |")
+                elif act.get("na"):
+                    lines.append(f"| L{act['level']} | {act['activity']} | N/A | **N/A Justification:** {_md_cell(act.get('na_reason', 'Not applicable'), 200)} |")
                 else:
                     lines.append(f"| L{act['level']} | {act['activity']} | ✗ | **Needed:** {_md_cell(act['next_step'], 200)} |")
 
@@ -1963,13 +2286,24 @@ def generate_job_summary_markdown(
             lines.append("")
 
         lines.extend([
-            "### 3. Non-Repository Sub-Dimensions (Complete Manually in DSOMM Web App)",
-            "The following DSOMM domains depend on organizational processes or runtime infrastructure outside repository code and should be attested directly in the DSOMM web UI before exporting your final report:",
-            "- **Culture and Organization → Education and Guidance / Process:** Security Champions, developer security training, change management, and BCDR practices.",
-            "- **Implementation → Identity and Access Management:** Central IdP, MFA, RBAC/least-privilege, and access recertification.",
-            "- **Information Gathering → Logging & Monitoring:** Centralized system/application logging, SIEM correlation, and alerting.",
-            "- **Agentic AI → Data Protection / Guidance / Isolation / Verification:** AI usage policies, prompt/output guardrails, and agent sandboxing (if applicable).",
+            "### 3. Organizational & Non-Repository Sub-Dimensions (`.github/dsomm-attestations.yml` Bridge)",
         ])
+        if org_attestations:
+            lines.extend([
+                f"Loaded **{len(org_attestations)}** organizational/AI attestation(s) from `.github/dsomm-attestations.yml` (ready to paste into `http://localhost:8080`):",
+                "| Attested DSOMM Activity / Domain | Status | Copy-Paste Organizational Evidence |",
+                "| :--- | :---: | :--- |",
+            ])
+            for k, v in org_attestations.items():
+                lines.append(f"| {_md_cell(k, 80)} | ✓ | `[{today}] {_md_cell(v, 200)}` |")
+        else:
+            lines.extend([
+                "Add an optional `.github/dsomm-attestations.yml` file to record organization-wide controls (IAM, SIEM, Security Champions, AI Usage Policy) alongside repository checks:",
+                "- **Culture and Organization → Education and Guidance / Process:** Security Champions, developer security training, change management, and BCDR practices.",
+                "- **Implementation → Identity and Access Management:** Central IdP, MFA, RBAC/least-privilege, and access recertification.",
+                "- **Information Gathering → Logging & Monitoring:** Centralized system/application logging, SIEM correlation, and alerting.",
+                "- **Agentic AI → Guidance / Isolation / Verification:** AI usage policy, AI agent inventory, and agent sandboxing.",
+            ])
         out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return
 
@@ -2114,9 +2448,17 @@ def generate_dsomm_audit_pdf(
                 r = table.row()
                 r.cell(_pdf_safe(f"{sub['dimension']} > {sub['sub_dimension']}"))
                 r.cell(_pdf_safe(f"{act['activity']} (L{act['level']})"))
-                r.cell("[OK]" if act["compliant"] else "[X]")
-                detail = act["evidence"] if act["compliant"] else f"Needed: {act['next_step']}"
-                r.cell(_pdf_safe(detail[:125]))
+                if act["compliant"]:
+                    r.cell("[OK]")
+                    held = f" (Credit held until L{act['blocked_by_level']} is met)" if act.get("credit_held") else ""
+                    detail = f"{act['evidence']}{held}"
+                elif act.get("na"):
+                    r.cell("N/A")
+                    detail = f"N/A: {act.get('na_reason', '')}"
+                else:
+                    r.cell("[X]")
+                    detail = f"Needed: {act['next_step']}"
+                r.cell(_pdf_safe(detail[:165]))
 
     pdf.output(str(out_dir / "dsomm-repository-maturity-audit.pdf"))
 
