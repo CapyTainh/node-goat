@@ -120,6 +120,7 @@ jobs:
           path: |
             dsomm-audit-out/dsomm-import.yaml
             dsomm-audit-out/dsomm-matrix-evidence.json
+            dsomm-audit-out/dsomm-scoring-audit-log.json
             dsomm-audit-out/dsomm-circular-heatmap.png
             dsomm-audit-out/job-summary.md
           retention-days: 90
