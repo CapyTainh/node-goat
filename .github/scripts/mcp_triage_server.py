@@ -185,15 +185,16 @@ def _severity_from_sarif(level: str, sec_sev: Any) -> str:
 MANIFEST_AND_LOCKFILE_NAMES = LOCKFILE_FILENAMES | {"package.json", "pyproject.toml"}
 
 
-def _discover_repo_lockfiles(repo_dir: Path | None) -> list[str]:
+def _discover_repo_lockfiles(repo_dir: Path | None, extra_manifests: list[str] | None = None) -> list[str]:
     if not repo_dir or not repo_dir.exists():
         return []
+    allowed = MANIFEST_AND_LOCKFILE_NAMES | {m.strip() for m in (extra_manifests or []) if m.strip()}
     found: list[str] = []
     skip_dirs = {".git", "node_modules", "venv", ".venv", "__pycache__", "staged-artifacts", "mcp-triage-out"}
     for root, dirs, files in os.walk(repo_dir):
         dirs[:] = [d for d in dirs if d not in skip_dirs]
         for fname in files:
-            if fname in MANIFEST_AND_LOCKFILE_NAMES:
+            if fname in allowed:
                 found.append(os.path.relpath(os.path.join(root, fname), repo_dir).replace("\\", "/"))
     return sorted(set(found))
 
@@ -224,6 +225,16 @@ AI_SDK_MARKERS = (
 )
 
 
+DEFAULT_POLICY_CONFIG: dict[str, Any] = {
+    "gated_weight": 0.70,
+    "activity_weight": 0.30,
+    "sla_days": {"P0": 3, "P1": 14, "P2": 30, "P3": 90},
+    "extra_manifests": [],
+    "extra_ai_rule_files": [],
+    "config_source": "Built-in Default Policy",
+}
+
+
 def _parse_simple_yaml_mapping(text: str) -> dict[str, str]:
     """Parses flat `key: value` or `Activity Name: "reason/evidence"` YAML files without requiring PyYAML."""
     try:
@@ -247,8 +258,72 @@ def _parse_simple_yaml_mapping(text: str) -> dict[str, str]:
     return result
 
 
-def _inspect_repo_and_github_controls(repo_dir: Path | None, repo_slug: str = "", gh_token: str = "") -> dict[str, Any]:
+def _load_dsomm_policy_config(repo_dir: Path | None) -> dict[str, Any]:
+    """Loads optional `.github/dsomm-config.yml` to customize weights, SLAs, and file/tool matchers."""
+    cfg: dict[str, Any] = {
+        "gated_weight": DEFAULT_POLICY_CONFIG["gated_weight"],
+        "activity_weight": DEFAULT_POLICY_CONFIG["activity_weight"],
+        "sla_days": dict(DEFAULT_POLICY_CONFIG["sla_days"]),
+        "extra_manifests": [],
+        "extra_ai_rule_files": [],
+        "config_source": "Built-in Default Policy",
+    }
+    if not repo_dir or not repo_dir.exists():
+        return cfg
+
+    cfg_path = repo_dir / ".github" / "dsomm-config.yml"
+    if not cfg_path.is_file():
+        return cfg
+
+    raw = _parse_simple_yaml_mapping(cfg_path.read_text(encoding="utf-8", errors="ignore"))
+    if not raw:
+        return cfg
+
+    cfg["config_source"] = ".github/dsomm-config.yml"
+    try:
+        if "gated_weight" in raw:
+            gw = max(0.0, min(1.0, float(raw["gated_weight"])))
+            cfg["gated_weight"] = round(gw, 4)
+            cfg["activity_weight"] = round(1.0 - gw, 4)
+        if "activity_weight" in raw and "gated_weight" not in raw:
+            aw = max(0.0, min(1.0, float(raw["activity_weight"])))
+            cfg["activity_weight"] = round(aw, 4)
+            cfg["gated_weight"] = round(1.0 - aw, 4)
+    except ValueError:
+        pass
+
+    for prio in ("P0", "P1", "P2", "P3"):
+        key = f"sla_{prio.lower()}"
+        if key in raw:
+            try:
+                cfg["sla_days"][prio] = max(1, int(raw[key]))
+            except ValueError:
+                pass
+
+    if "extra_manifests" in raw:
+        cfg["extra_manifests"] = [x.strip() for x in raw["extra_manifests"].split(",") if x.strip()]
+    if "extra_ai_rule_files" in raw:
+        cfg["extra_ai_rule_files"] = [x.strip() for x in raw["extra_ai_rule_files"].split(",") if x.strip()]
+
+    return cfg
+
+
+def _inspect_repo_and_github_controls(
+    repo_dir: Path | None,
+    repo_slug: str = "",
+    gh_token: str = "",
+    policy_cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    active_policy = policy_cfg or _load_dsomm_policy_config(repo_dir)
     default_branch = _fetch_default_branch(repo_slug, gh_token)
+    api_diag: dict[str, str] = {
+        "repo_metadata_and_push_protection": "skipped (no token/slug)",
+        "classic_branch_protection": "skipped (no token/slug)",
+        "repository_rulesets": "skipped (no token/slug)",
+        "workflow_run_history": "skipped (no token/slug)",
+        "closed_code_scanning_alerts": "skipped (no token/slug)",
+    }
+
     info: dict[str, Any] = {
         "default_branch": default_branch,
         "has_gitignore": False,
@@ -265,6 +340,8 @@ def _inspect_repo_and_github_controls(repo_dir: Path | None, repo_slug: str = ""
         "detected_ai_sdks": [],
         "dsomm_na_overrides": {},
         "dsomm_org_attestations": {},
+        "policy_config": active_policy,
+        "api_diagnostics": api_diag,
         "branch_protected": False,
         "require_pr_reviews": False,
         "require_status_checks": False,
@@ -311,7 +388,8 @@ def _inspect_repo_and_github_controls(repo_dir: Path | None, repo_slug: str = ""
         info["human_threat_models"] = sorted(tm_files)
 
         found_ai_rules: list[str] = []
-        for rf in AI_RULE_FILES:
+        rule_candidates = list(AI_RULE_FILES) + list(active_policy.get("extra_ai_rule_files") or [])
+        for rf in dict.fromkeys(rule_candidates):
             rpath = repo_dir / rf
             if rpath.is_file():
                 found_ai_rules.append(rf)
@@ -345,8 +423,9 @@ def _inspect_repo_and_github_controls(repo_dir: Path | None, repo_slug: str = ""
             sec_analysis = repo_meta.get("security_and_analysis") or {}
             push_prot = sec_analysis.get("secret_scanning_push_protection") or {}
             info["secret_push_protection"] = (push_prot.get("status") == "enabled")
-        except Exception:
-            pass
+            api_diag["repo_metadata_and_push_protection"] = f"ok (push_protection={info['secret_push_protection']})"
+        except Exception as exc:
+            api_diag["repo_metadata_and_push_protection"] = f"unavailable ({type(exc).__name__})"
 
         # 1. Classic Branch Protection
         try:
@@ -363,8 +442,9 @@ def _inspect_repo_and_github_controls(repo_dir: Path | None, repo_slug: str = ""
                 info["require_status_checks"] = bool(bp.get("required_status_checks"))
                 allow_force = (bp.get("allow_force_pushes") or {}).get("enabled")
                 info["block_force_pushes"] = (allow_force is False) or (allow_force is None)
-        except Exception:
-            pass
+                api_diag["classic_branch_protection"] = "ok (active)"
+        except Exception as exc:
+            api_diag["classic_branch_protection"] = f"none/404 ({type(exc).__name__})"
 
         # 2. Modern GitHub Repository Rulesets fallback
         try:
@@ -386,8 +466,11 @@ def _inspect_repo_and_github_controls(repo_dir: Path | None, repo_slug: str = ""
                         info["require_status_checks"] = True
                     elif rtype == "non_fast_forward":
                         info["block_force_pushes"] = True
-        except Exception:
-            pass
+                api_diag["repository_rulesets"] = f"ok ({len(rules)} rule(s))"
+            else:
+                api_diag["repository_rulesets"] = "ok (0 rules configured)"
+        except Exception as exc:
+            api_diag["repository_rulesets"] = f"unavailable ({type(exc).__name__})"
 
         try:
             runs_data = _gh_request_json(
@@ -396,8 +479,9 @@ def _inspect_repo_and_github_controls(repo_dir: Path | None, repo_slug: str = ""
                 timeout=10,
             )
             info["scheduled_runs_completed"] = int(runs_data.get("total_count") or len(runs_data.get("workflow_runs") or []))
-        except Exception:
-            pass
+            api_diag["workflow_run_history"] = f"ok ({info['scheduled_runs_completed']} runs)"
+        except Exception as exc:
+            api_diag["workflow_run_history"] = f"unavailable ({type(exc).__name__})"
 
         try:
             closed_list = _gh_request_json(
@@ -407,8 +491,9 @@ def _inspect_repo_and_github_controls(repo_dir: Path | None, repo_slug: str = ""
             )
             if isinstance(closed_list, list):
                 info["closed_alerts_count"] = len(closed_list)
-        except Exception:
-            pass
+                api_diag["closed_code_scanning_alerts"] = f"ok ({info['closed_alerts_count']} closed)"
+        except Exception as exc:
+            api_diag["closed_code_scanning_alerts"] = f"unavailable ({type(exc).__name__})"
 
     return info
 
@@ -599,11 +684,17 @@ def _cleanup_legacy_alerts_and_tools(repo_slug: str, gh_token: str, active_tools
     return result
 
 
-def _fetch_github_sla_metrics(repo_slug: str = "", gh_token: str = "") -> dict[str, Any]:
+def _fetch_github_sla_metrics(
+    repo_slug: str = "",
+    gh_token: str = "",
+    sla_days: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    active_sla = sla_days or SLA_DAYS_BY_PRIORITY
     default_metrics: dict[str, Any] = {
         "connected": False,
         "source": "Current CI Snapshot",
         "active_count": 0,
+        "sla_days": dict(active_sla),
         "sla_breached_total": 0,
         "sla_breached_by_layer": {},
         "sla_breached_by_priority": {"P0": 0, "P1": 0, "P2": 0, "P3": 0},
@@ -650,7 +741,7 @@ def _fetch_github_sla_metrics(repo_slug: str = "", gh_token: str = "") -> dict[s
             else "P2" if sev == "medium"
             else "P3"
         )
-        if age_days > SLA_DAYS_BY_PRIORITY.get(prio, 30):
+        if age_days > active_sla.get(prio, 30):
             total_breached += 1
             breached_by_layer[layer] = breached_by_layer.get(layer, 0) + 1
             breached_by_prio[prio] += 1
@@ -659,6 +750,7 @@ def _fetch_github_sla_metrics(repo_slug: str = "", gh_token: str = "") -> dict[s
         "connected": True,
         "source": "GitHub Code Scanning API",
         "active_count": len(alerts),
+        "sla_days": dict(active_sla),
         "sla_breached_total": total_breached,
         "sla_breached_by_layer": breached_by_layer,
         "sla_breached_by_priority": breached_by_prio,
@@ -720,10 +812,14 @@ def _collect_sarif_rules(run: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return rules
 
 
-def parse_staged_artifacts(stage_dir: Path, repo_dir: Path | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def parse_staged_artifacts(
+    stage_dir: Path,
+    repo_dir: Path | None = None,
+    extra_manifests: list[str] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     findings: list[dict[str, Any]] = []
     governance_checks: list[dict[str, Any]] = []
-    sca_targets_scanned = _discover_repo_lockfiles(repo_dir)
+    sca_targets_scanned = _discover_repo_lockfiles(repo_dir, extra_manifests)
     seen_sarif_paths: set[Path] = set()
 
     declared_direct: set[str] = set()
@@ -1408,7 +1504,12 @@ def compute_dsomm_scores(
     gov_summary: dict[str, Any],
     sla_metrics: dict[str, Any],
     subdomain_catalog: list[dict[str, Any]] | None = None,
+    policy_cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    active_policy = policy_cfg or DEFAULT_POLICY_CONFIG
+    gw = float(active_policy.get("gated_weight", 0.70))
+    aw = float(active_policy.get("activity_weight", 0.30))
+
     findings = triage_summary["findings"]
     breached_by_layer = sla_metrics.get("sla_breached_by_layer") or {}
     subdim_by_name = {s["sub_dimension"]: s for s in (subdomain_catalog or [])}
@@ -1436,26 +1537,37 @@ def compute_dsomm_scores(
         if applicable_subs:
             sub_scores: list[float] = []
             display_levels: list[int] = []
+            formula_parts: list[str] = []
             for s in applicable_subs:
                 v_lvl = int(s.get("verified_level") or 0)
                 active_acts = [a for a in s["activities"] if not a.get("na")]
                 max_possible = max((int(a["level"]) for a in active_acts), default=1)
-                comp_ratio = sum(1 for a in active_acts if a["compliant"]) / max(len(active_acts), 1)
+                comp_count = sum(1 for a in active_acts if a["compliant"])
+                total_active = max(len(active_acts), 1)
+                comp_ratio = comp_count / total_active
                 gated_ratio = min(v_lvl / max(max_possible, 1), 1.0)
-                sub_scores.append((0.70 * gated_ratio + 0.30 * comp_ratio) * 100.0)
+                sub_pct = (gw * gated_ratio + aw * comp_ratio) * 100.0
+                sub_scores.append(sub_pct)
                 display_levels.append(v_lvl if v_lvl > 0 else (1 if comp_ratio >= 0.5 else 0))
+                formula_parts.append(
+                    f"{s['sub_dimension']}: {gw:.2f}*({v_lvl}/{max_possible}) + {aw:.2f}*({comp_count}/{total_active}) = {sub_pct:.1f}%"
+                )
             score = round(sum(sub_scores) / len(sub_scores), 1)
             lvl = round(sum(display_levels) / len(display_levels))
             status = f"L{lvl}"
+            formula_trace = " | ".join(formula_parts)
         else:
             score, lvl, status = 0.0, 0, "N/A"
+            formula_trace = "All mapped sub-dimensions marked N/A (excluded from overall average)"
 
         domains.append({
             "axis_key": key,
             "label": DSOMM_AXIS_LABELS[key],
+            "mapped_subdimensions": DOMAIN_SUBDIM_MAP.get(key, []),
             "score_pct": score,
             "level": lvl,
             "status_label": status,
+            "formula_trace": formula_trace,
             "counts": {"P0": p0, "P1": p1, "P2": p2, "P3": p3, "SLA_Breached": sla_b},
             "evidence": evidence,
         })
@@ -1467,9 +1579,98 @@ def compute_dsomm_scores(
         "owasp_dsomm": {
             "Overall_Pct": overall,
             "Overall_Level": f"L{overall_lvl}",
+            "Policy_Weights": {"gated_weight": gw, "activity_weight": aw, "config_source": active_policy.get("config_source")},
             "SLA_Metrics": sla_metrics,
             "Domain_Details": domains,
         }
+    }
+
+
+def build_dsomm_scoring_audit_log(
+    repo_name: str,
+    stage_dir: Path,
+    triage: dict[str, Any],
+    gov_summary: dict[str, Any],
+    sla_metrics: dict[str, Any],
+    repo_controls: dict[str, Any],
+    subdomain_catalog: list[dict[str, Any]],
+    maturity: dict[str, Any],
+) -> dict[str, Any]:
+    """
+    Produces a complete, auditable provenance log explaining every input artifact, API status,
+    policy weight, per-activity evaluation, and 8-domain math calculation behind the DSOMM score.
+    """
+    staged_files = sorted(
+        str(p.relative_to(stage_dir)).replace("\\", "/")
+        for p in stage_dir.rglob("*")
+        if p.is_file()
+    ) if stage_dir.exists() else []
+
+    activity_traces: list[dict[str, Any]] = []
+    suggested_overrides: list[str] = []
+    for sub in subdomain_catalog:
+        for act in sub["activities"]:
+            outcome = (
+                "PASS (Credit Held)"
+                if (act["compliant"] and act.get("credit_held"))
+                else ("PASS" if act["compliant"] else ("N/A" if act.get("na") else "FAIL"))
+            )
+            activity_traces.append({
+                "dimension": sub["dimension"],
+                "sub_dimension": sub["sub_dimension"],
+                "level": act["level"],
+                "activity": act["activity"],
+                "outcome": outcome,
+                "blocked_by_level": act.get("blocked_by_level"),
+                "rationale_or_evidence": act["evidence"] if act["compliant"] else (act.get("na_reason") or act["next_step"]),
+            })
+            if outcome == "FAIL":
+                suggested_overrides.append(f'# {act["activity"]}: "N/A — <explain why not applicable to {repo_name}>"')
+
+    dsomm = maturity["owasp_dsomm"]
+    return {
+        "audit_timestamp_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "repository": repo_name,
+        "overall_result": {
+            "overall_maturity_pct": dsomm["Overall_Pct"],
+            "overall_maturity_level": dsomm["Overall_Level"],
+            "active_domains_averaged": sum(1 for d in dsomm["Domain_Details"] if d["status_label"] != "N/A"),
+        },
+        "policy_configuration": repo_controls.get("policy_config") or DEFAULT_POLICY_CONFIG,
+        "input_and_api_diagnostics": {
+            "staged_scanner_files_detected": staged_files,
+            "scanner_layers_active": sorted(triage.get("layer_breakdown", {}).keys()),
+            "sca_manifests_discovered": gov_summary.get("sca_targets_scanned") or [],
+            "openssf_scorecard_rules": f"{gov_summary.get('passed_checks', 0)}/{gov_summary.get('total_checks', 0)} passed",
+            "sla_source": sla_metrics.get("source"),
+            "github_api_endpoints": repo_controls.get("api_diagnostics") or {},
+        },
+        "domain_scoring_breakdown": [
+            {
+                "axis_key": d["axis_key"],
+                "label": d["label"],
+                "mapped_subdimensions": d["mapped_subdimensions"],
+                "heatmap_ring_level": d["level"],
+                "score_pct": d["score_pct"],
+                "formula_calculation": d["formula_trace"],
+            }
+            for d in dsomm["Domain_Details"]
+        ],
+        "activity_decision_trace": activity_traces,
+        "customization_templates": {
+            "dsomm_config_yml_example": [
+                "# Save as .github/dsomm-config.yml to customize weights, SLAs, or file matchers",
+                "gated_weight: 0.70",
+                "activity_weight: 0.30",
+                "sla_p0: 3",
+                "sla_p1: 14",
+                "sla_p2: 30",
+                "sla_p3: 90",
+                "# extra_manifests: poetry.lock, Cargo.lock",
+                "# extra_ai_rule_files: .cursor/rules/security.mdc",
+            ],
+            "dsomm_overrides_yml_candidates": suggested_overrides[:12],
+        },
     }
 
 
@@ -2204,6 +2405,7 @@ def generate_job_summary_markdown(
     repo_controls: dict[str, Any],
     out_path: Path,
     mode: str = "engineer-triage",
+    scoring_audit_log: dict[str, Any] | None = None,
 ) -> None:
     pb = triage["priority_breakdown"]
     dsomm = maturity["owasp_dsomm"]
@@ -2303,6 +2505,37 @@ def generate_job_summary_markdown(
                 "- **Implementation → Identity and Access Management:** Central IdP, MFA, RBAC/least-privilege, and access recertification.",
                 "- **Information Gathering → Logging & Monitoring:** Centralized system/application logging, SIEM correlation, and alerting.",
                 "- **Agentic AI → Guidance / Isolation / Verification:** AI usage policy, AI agent inventory, and agent sandboxing.",
+            ])
+        if scoring_audit_log:
+            pol = scoring_audit_log.get("policy_configuration") or {}
+            diag = scoring_audit_log.get("input_and_api_diagnostics") or {}
+            api_diag = diag.get("github_api_endpoints") or {}
+            sla_cfg = pol.get("sla_days") or {}
+            lines.extend([
+                "",
+                "<details><summary>4. Scoring Provenance & Formula Audit Trail (Click to Expand)</summary>",
+                "",
+                f"**Active Policy Source:** `{pol.get('config_source', 'Built-in Default Policy')}` | "
+                f"**Weights:** `Gated Level = {pol.get('gated_weight', 0.70):.2f}`, `Activity Ratio = {pol.get('activity_weight', 0.30):.2f}` | "
+                f"**SLAs:** `P0={sla_cfg.get('P0', 3)}d, P1={sla_cfg.get('P1', 14)}d, P2={sla_cfg.get('P2', 30)}d, P3={sla_cfg.get('P3', 90)}d`",
+                "",
+                "**Input Artifacts & GitHub API Telemetry Status:**",
+                f"- **Staged Scanner Files (`{len(diag.get('staged_scanner_files_detected') or [])}`):** `{', '.join(diag.get('staged_scanner_files_detected') or ['none'])}`",
+                f"- **API Diagnostics:** " + " · ".join(f"`{k}`: `{v}`" for k, v in api_diag.items()),
+                "",
+                "**8-Domain Heatmap & Percentage Calculation Breakdown:**",
+                "| Heatmap Axis | Mapped Sub-Dimensions | Ring | Score % | Exact Formula Calculation |",
+                "| :--- | :--- | :---: | :---: | :--- |",
+            ])
+            for d in scoring_audit_log.get("domain_scoring_breakdown") or []:
+                subs_str = ", ".join(d.get("mapped_subdimensions") or [])
+                lines.append(
+                    f"| {d['label']} | {subs_str} | L{d['heatmap_ring_level']} | **{d['score_pct']}%** | `{_md_cell(d['formula_calculation'], 180)}` |"
+                )
+            lines.extend([
+                "",
+                "> Full per-activity decision trace and `.github/dsomm-config.yml` / `.github/dsomm-overrides.yml` templates are saved in `dsomm-scoring-audit-log.json` inside the workflow artifact.",
+                "</details>",
             ])
         out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return
@@ -2548,14 +2781,22 @@ def main() -> None:
         repo_path = Path(args.repo_dir) if args.repo_dir else None
         hist_path = Path(args.history_dir) if args.history_dir else None
 
-        raw, gov = parse_staged_artifacts(Path(args.stage_dir), repo_path)
+        policy_cfg = _load_dsomm_policy_config(repo_path)
+        raw, gov = parse_staged_artifacts(Path(args.stage_dir), repo_path, policy_cfg.get("extra_manifests"))
         triage = correlate_and_prioritize(raw, gov)
-        sla = _fetch_github_sla_metrics(args.repo_slug, args.gh_token)
-        repo_controls = _inspect_repo_and_github_controls(repo_path, args.repo_slug, args.gh_token)
-        baseline_maturity = compute_dsomm_scores(triage, gov, sla)
+        sla = _fetch_github_sla_metrics(args.repo_slug, args.gh_token, policy_cfg.get("sla_days"))
+        repo_controls = _inspect_repo_and_github_controls(repo_path, args.repo_slug, args.gh_token, policy_cfg)
+        baseline_maturity = compute_dsomm_scores(triage, gov, sla, policy_cfg=policy_cfg)
         subdomain_catalog = build_dsomm_subdomain_catalog(args.repo_name, triage, baseline_maturity, gov, repo_controls)
-        maturity = compute_dsomm_scores(triage, gov, sla, subdomain_catalog)
+        maturity = compute_dsomm_scores(triage, gov, sla, subdomain_catalog, policy_cfg=policy_cfg)
         trend = _update_dsomm_history(hist_path, args.repo_name, triage, maturity, gov)
+        scoring_audit_log = (
+            build_dsomm_scoring_audit_log(
+                args.repo_name, Path(args.stage_dir), triage, gov, sla, repo_controls, subdomain_catalog, maturity
+            )
+            if args.mode == "dsomm-audit"
+            else None
+        )
 
         if args.prune_retired_tools and args.repo_slug and args.gh_token:
             active_tools = {f["tool"] for f in triage["findings"]} | {
@@ -2580,11 +2821,16 @@ def main() -> None:
             repo_controls,
             out_path / "job-summary.md",
             mode=args.mode,
+            scoring_audit_log=scoring_audit_log,
         )
 
         if args.mode == "dsomm-audit":
             (out_path / "dsomm-matrix-evidence.json").write_text(
                 json.dumps({"repository": args.repo_name, "maturity": maturity, "repo_controls": repo_controls, "sub_dimensions": subdomain_catalog}, indent=2),
+                encoding="utf-8",
+            )
+            (out_path / "dsomm-scoring-audit-log.json").write_text(
+                json.dumps(scoring_audit_log, indent=2),
                 encoding="utf-8",
             )
             generate_dsomm_import_yaml(args.repo_name, maturity, subdomain_catalog, repo_controls, out_path / "dsomm-import.yaml")
