@@ -77,15 +77,6 @@ LAYER_DISPLAY_INFO = {
     "runtime-layer": ("DAST (Live Runtime App)", "Grouped by ZAP rule across repeated endpoints"),
 }
 
-SCORECARD_GUIDANCE = {
-    "BranchProtectionID": ("High", "Enable branch protection on default branch (require PR reviews & status checks)."),
-    "PinnedDependenciesID": ("High", "Pin third-party GitHub Actions & base images to full 40-char commit SHAs."),
-    "TokenPermissionsID": ("High", "Declare explicit least-privilege `permissions: contents: read` at workflow top level."),
-    "DependencyUpdateToolID": ("Medium", "Configure Dependabot or Renovate (`.github/dependabot.yml`) for automated PR bumps."),
-    "CodeReviewID": ("Medium", "Enforce mandatory peer code review approval before merging pull requests."),
-    "SecurityPolicyID": ("Low", "Add a complete `SECURITY.md` vulnerability disclosure policy with contact & SLA details."),
-}
-
 CWE_FIXES = {
     "78": "Avoid shell execution with untrusted input; use parameterized process args (`execFile` / `escapeshellarg`).",
     "79": "Context-encode untrusted output and enforce a strict Content-Security-Policy (CSP).",
@@ -140,12 +131,6 @@ def _smart_title(text: str, max_len: int = 115) -> str:
     if 20 <= len(first) <= max_len:
         return f"{first}."
     return f"{clean[: max_len - 3].rsplit(' ', 1)[0]}..."
-
-
-def _pdf_safe(text: str) -> str:
-    for k, v in (("\u2014", "-"), ("\u2013", "-"), ("\u2018", "'"), ("\u2019", "'"), ("\u201c", '"'), ("\u201d", '"'), ("\u2022", "*"), ("\u2192", "->"), ("\u2713", "[OK]"), ("\u2717", "[X]")):
-        text = (text or "").replace(k, v)
-    return (text or "").encode("latin-1", "replace").decode("latin-1")
 
 
 def _gh_headers(token: str) -> dict[str, str]:
@@ -769,20 +754,31 @@ def parse_staged_artifacts(stage_dir: Path, repo_dir: Path | None = None) -> tup
                 is_codeql = "codeql" in tool_name.lower() or "sarif-results" in str(path)
                 rules = _collect_sarif_rules(run)
 
+                if default_layer == "governance-posture":
+                    failed_by_rule: dict[str, str] = {}
+                    for res in run.get("results") or []:
+                        rid = res.get("ruleId") or "UNKNOWN"
+                        msg_t = ((res.get("message") or {}).get("text") or rid).splitlines()[0]
+                        if "score is 10" not in msg_t.lower():
+                            failed_by_rule.setdefault(rid, msg_t)
+                    all_rule_ids = list(rules.keys()) or list(failed_by_rule.keys())
+                    for rid in all_rule_ids:
+                        rmeta = rules.get(rid) or {}
+                        rdesc = ((rmeta.get("shortDescription") or {}).get("text") or rid)
+                        passed = rid not in failed_by_rule
+                        governance_checks.append({
+                            "rule_id": rid,
+                            "summary": rdesc if passed else failed_by_rule[rid],
+                            "passed": passed,
+                        })
+                    continue
+
                 for res in run.get("results") or []:
                     rule_id = res.get("ruleId") or "UNKNOWN"
                     rule_meta = rules.get(rule_id) or {}
                     props = rule_meta.get("properties") or {}
                     msg_text = _clean_semgrep_text((res.get("message") or {}).get("text") or rule_id)
                     raw_msg = msg_text.splitlines()[0] if msg_text else rule_id
-
-                    if default_layer == "governance-posture":
-                        governance_checks.append({
-                            "rule_id": rule_id,
-                            "summary": raw_msg,
-                            "passed": "score is 10" in raw_msg.lower() or "score is 9" in raw_msg.lower(),
-                        })
-                        continue
 
                     locations = res.get("locations") or [{}]
                     first_loc = locations[0] if locations and isinstance(locations[0], dict) else {}
@@ -1392,29 +1388,63 @@ def export_mcp_correlated_sarif(triaged_findings: list[dict[str, Any]], out_path
     )
 
 
-def compute_dsomm_scores(triage_summary: dict[str, Any], gov_summary: dict[str, Any], sla_metrics: dict[str, Any]) -> dict[str, Any]:
-    findings = triage_summary["findings"]
-    pb = triage_summary["priority_breakdown"]
-    breached_by_layer = sla_metrics.get("sla_breached_by_layer") or {}
-    sca_targets = gov_summary.get("sca_targets_scanned") or []
+DOMAIN_SUBDIM_MAP = {
+    "Static_Depth_Apps": ["Static depth for applications"],
+    "Static_Depth_Infra": ["Static depth for infrastructure", "Infrastructure Hardening"],
+    "Dynamic_Depth_Apps": ["Dynamic depth for applications", "Application Hardening"],
+    "Dynamic_Depth_Container": ["Dynamic depth for infrastructure"],
+    "Patch_Management_SCA": ["Patch Management", "Deployment"],
+    "Build_And_Source_Control": ["Build", "Development and Source Control"],
+    "Design_Threat_Modeling": ["Design"],
+    "Consolidation_And_Gate": ["Consolidation", "Test KPI"],
+}
 
-    def _eval(key: str, layer_name: str, evidence: str, l4_target: str, l5_target: str, has_targets: bool = True) -> dict[str, Any]:
+
+def compute_dsomm_scores(
+    triage_summary: dict[str, Any],
+    gov_summary: dict[str, Any],
+    sla_metrics: dict[str, Any],
+    subdomain_catalog: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    findings = triage_summary["findings"]
+    breached_by_layer = sla_metrics.get("sla_breached_by_layer") or {}
+    subdim_by_name = {s["sub_dimension"]: s for s in (subdomain_catalog or [])}
+
+    domain_meta = [
+        ("Static_Depth_Apps", "code-layer", "CodeQL / Semgrep SAST + gated static app checks"),
+        ("Static_Depth_Infra", "iac-cicd-layer", "Checkov IaC & Dockerfile hardening checks"),
+        ("Dynamic_Depth_Apps", "runtime-layer", "OWASP ZAP DAST + runtime app hardening"),
+        ("Dynamic_Depth_Container", "container-layer", "Stage 2 exposed service & port probing"),
+        ("Patch_Management_SCA", "dependency-layer", "Trivy FS SCA, SBOM & patch policy"),
+        ("Build_And_Source_Control", "governance-posture", "CI/CD build & GitHub source control guardrails"),
+        ("Design_Threat_Modeling", "threat-model-layer", "Hybrid STRIDE threat modeling"),
+        ("Consolidation_And_Gate", "consolidation-layer", "MCP correlation, triage & SLA tracking"),
+    ]
+
+    domains: list[dict[str, Any]] = []
+    for key, layer_name, evidence in domain_meta:
         items = [f for f in findings if f["layer"] == layer_name]
         p0, p1, p2, p3 = (sum(1 for f in items if f["priority"] == p) for p in ("P0", "P1", "P2", "P3"))
         sla_b = breached_by_layer.get(layer_name, 0)
-        if not has_targets:
-            score, lvl, status = 60.0, 3, "L3 Baseline"
-        elif p0 > 0:
-            score, lvl, status = max(25.0, round(40.0 - min(p0 * 5.0, 15.0), 1)), 2, "L2 Initial"
-        elif p1 > 0 and sla_b > 0:
-            score, lvl, status = max(35.0, round(48.0 - min(sla_b * 2.0, 13.0), 1)), 2, "L2 SLA Breach"
-        elif p1 > 0:
-            score, lvl, status = max(45.0, round(60.0 - min(p1 * 1.5, 15.0), 1)), 3, "L3 Repeatable"
-        elif p2 > 0 or p3 > 0:
-            score, lvl, status = max(65.0, round(78.0 - min(p2 * 0.3 + p3 * 0.4 + sla_b, 13.0), 1)), 4, "L4 Managed"
+
+        mapped_subs = [subdim_by_name[name] for name in DOMAIN_SUBDIM_MAP.get(key, []) if name in subdim_by_name]
+        applicable_subs = [s for s in mapped_subs if s.get("verified_level") != "N/A"]
+
+        if applicable_subs:
+            ratios: list[float] = []
+            gated_levels: list[int] = []
+            for s in applicable_subs:
+                v_lvl = int(s.get("verified_level") or 0)
+                max_possible = max((int(a["level"]) for a in s["activities"] if not a.get("na")), default=1)
+                ratios.append(min(v_lvl / max(max_possible, 1), 1.0))
+                gated_levels.append(v_lvl)
+            score = round((sum(ratios) / len(ratios)) * 100.0, 1)
+            lvl = min(gated_levels)
+            status = f"L{lvl} (Gated)"
         else:
-            score, lvl, status = 80.0, 4, "L4 Managed"
-        return {
+            score, lvl, status = 0.0, 0, "N/A"
+
+        domains.append({
             "axis_key": key,
             "label": DSOMM_AXIS_LABELS[key],
             "score_pct": score,
@@ -1422,58 +1452,15 @@ def compute_dsomm_scores(triage_summary: dict[str, Any], gov_summary: dict[str, 
             "status_label": status,
             "counts": {"P0": p0, "P1": p1, "P2": p2, "P3": p3, "SLA_Breached": sla_b},
             "evidence": evidence,
-        }
+        })
 
-    domains = [
-        _eval("Static_Depth_Apps", "code-layer", "CodeQL / Semgrep SAST active", "sanitize SQLi/CmdInj/XSS sinks", "add custom org rules"),
-        _eval("Static_Depth_Infra", "iac-cicd-layer", "Checkov IaC & Dockerfile scanner active", "remove secrets & privileged configs", "enforce HEALTHCHECK & non-root USER"),
-        _eval("Dynamic_Depth_Apps", "runtime-layer", "OWASP ZAP baseline DAST active", "patch runtime High/Critical endpoints", "enforce CSP/HSTS headers"),
-        _eval("Dynamic_Depth_Container", "container-layer", "Trivy image scan active", "upgrade base image packages", "adopt distroless base images"),
-        _eval("Patch_Management_SCA", "dependency-layer", f"Trivy FS ({', '.join(sca_targets) or 'no lockfile'})", "upgrade Direct & KEV dependencies", "enable automated Renovate/Dependabot PRs", has_targets=bool(sca_targets)),
-    ]
-
-    gov_total = max(gov_summary.get("total_checks", 1), 1)
-    gov_failed = gov_summary.get("failed_checks", 0)
-    sc_score = round(35.0 + max(0.0, (gov_total - gov_failed) / gov_total) * 65.0, 1)
-    sc_lvl = max(1, min(5, round(sc_score / 20.0)))
-    domains.append({
-        "axis_key": "Build_And_Source_Control",
-        "label": DSOMM_AXIS_LABELS["Build_And_Source_Control"],
-        "score_pct": sc_score,
-        "level": sc_lvl,
-        "status_label": f"L{sc_lvl}",
-        "counts": {"P0": 0, "P1": 0, "P2": gov_failed, "P3": 0, "SLA_Breached": 0},
-        "evidence": f"OpenSSF Scorecard ({gov_total - gov_failed}/{gov_total} checks passed)",
-    })
-
-    tm_score, tm_lvl = (75.0, 4) if (pb["P0"] == 0 and pb["P1"] == 0) else (55.0, 3)
-    domains.append({
-        "axis_key": "Design_Threat_Modeling",
-        "label": DSOMM_AXIS_LABELS["Design_Threat_Modeling"],
-        "score_pct": tm_score,
-        "level": tm_lvl,
-        "status_label": f"L{tm_lvl}",
-        "counts": {"P0": pb["P0"], "P1": pb["P1"], "P2": 0, "P3": 0, "SLA_Breached": 0},
-        "evidence": "Hybrid STRIDE DFD workflow deployed",
-    })
-
-    total_sla_b = sla_metrics.get("sla_breached_total", 0)
-    gate_score, gate_lvl = (40.0, 2) if pb["P0"] > 0 else ((max(62.0, round(74.0 - min(total_sla_b * 0.5, 12.0), 1)), 4) if pb["P1"] > 0 else (88.0, 5))
-    domains.append({
-        "axis_key": "Consolidation_And_Gate",
-        "label": DSOMM_AXIS_LABELS["Consolidation_And_Gate"],
-        "score_pct": gate_score,
-        "level": gate_lvl,
-        "status_label": f"L{gate_lvl}",
-        "counts": {"P0": pb["P0"], "P1": pb["P1"], "P2": pb["P2"], "P3": pb["P3"], "SLA_Breached": total_sla_b},
-        "evidence": "MCP Triage + GitHub SLA tracking",
-    })
-
-    overall = round(sum(d["score_pct"] for d in domains) / len(domains), 2)
+    active_domains = [d for d in domains if d["status_label"] != "N/A"]
+    overall = round(sum(d["score_pct"] for d in active_domains) / max(len(active_domains), 1), 2)
+    overall_lvl = max(0, min(5, round(overall / 20.0)))
     return {
         "owasp_dsomm": {
             "Overall_Pct": overall,
-            "Overall_Level": f"L{max(1, min(5, round(overall / 20.0)))}",
+            "Overall_Level": f"L{overall_lvl}",
             "SLA_Metrics": sla_metrics,
             "Domain_Details": domains,
         }
@@ -2355,13 +2342,9 @@ def generate_job_summary_markdown(
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def generate_dsomm_audit_pdf(
+def generate_dsomm_heatmap_png(
     repo_name: str,
-    triage: dict[str, Any],
     maturity: dict[str, Any],
-    trend: dict[str, Any],
-    subdomain_catalog: list[dict[str, Any]],
-    repo_controls: dict[str, Any],
     out_dir: Path,
 ) -> None:
     try:
@@ -2369,13 +2352,12 @@ def generate_dsomm_audit_pdf(
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
         import numpy as np
-        from fpdf import FPDF
     except ImportError:
         return
 
     domains = maturity["owasp_dsomm"].get("Domain_Details") or []
     labels = [d["label"] for d in domains]
-    levels = [d["level"] for d in domains]
+    levels = [int(d["level"]) for d in domains]
     n = len(labels)
     angles = np.linspace(0, 2 * np.pi, n, endpoint=False)
     width = (2 * np.pi) / n
@@ -2384,90 +2366,87 @@ def generate_dsomm_audit_pdf(
     ax.set_theta_offset(np.pi / 2)
     ax.set_theta_direction(-1)
     for ring in range(1, 6):
-        ax.bar(angles, [1] * n, width=width, bottom=ring - 1, color=["#1e4e8c" if lvl >= ring else "#edf2f7" for lvl in levels], edgecolor="#4a5568", linewidth=0.9)
+        ax.bar(
+            angles,
+            [1] * n,
+            width=width,
+            bottom=ring - 1,
+            color=["#1e4e8c" if lvl >= ring else "#edf2f7" for lvl in levels],
+            edgecolor="#4a5568",
+            linewidth=0.9,
+        )
     ax.set_ylim(0, 5)
     ax.set_yticks([1, 2, 3, 4, 5])
     ax.set_yticklabels(["L1", "L2", "L3", "L4", "L5"], fontsize=8.5, fontweight="bold", color="#1a202c")
     ax.set_xticks(angles)
     ax.set_xticklabels(labels, fontsize=8.5, fontweight="bold")
     ax.tick_params(axis="x", pad=20)
-    ax.set_title(f"OWASP DSOMM 8-Domain Maturity Heatmap - {repo_name}", fontsize=11.5, fontweight="bold", pad=26)
+    ax.set_title(
+        f"OWASP DSOMM Sequential-Gated Maturity Heatmap - {repo_name} ({maturity['owasp_dsomm']['Overall_Pct']}%)",
+        fontsize=11,
+        fontweight="bold",
+        pad=26,
+    )
 
-    heatmap_png = out_dir / "dsomm-circular-heatmap.png"
     plt.tight_layout()
-    plt.savefig(heatmap_png, dpi=180)
+    plt.savefig(out_dir / "dsomm-circular-heatmap.png", dpi=180)
     plt.close(fig)
 
-    pdf = FPDF()
-    pdf.set_auto_page_break(auto=True, margin=12)
 
-    # Page 1: General Repository Health + Circular Heatmap
-    pdf.add_page()
-    pdf.set_font("Helvetica", "B", 14.5)
-    pdf.set_text_color(20, 45, 85)
-    pdf.cell(0, 8, _pdf_safe(f"OWASP DSOMM Repository Maturity & Evidence Audit: {repo_name}"), ln=True)
-    pdf.set_font("Helvetica", "", 8.8)
-    pdf.set_text_color(90, 90, 90)
-    pdf.cell(0, 5, _pdf_safe(f"Audit Date: {dt.date.today().isoformat()} | Branch: {repo_controls.get('default_branch', 'main')} | Copy-Paste Evidence & Next-Level Roadmap"), ln=True)
-    pdf.ln(2)
-
+def generate_dsomm_import_yaml(
+    repo_name: str,
+    maturity: dict[str, Any],
+    subdomain_catalog: list[dict[str, Any]],
+    repo_controls: dict[str, Any],
+    out_path: Path,
+) -> None:
+    """Exports an OWASP DSOMM web-app compatible YAML assessment file with verified evidence & N/A reasons."""
+    today = dt.date.today().isoformat()
     dsomm = maturity["owasp_dsomm"]
-    sla = dsomm.get("SLA_Metrics") or {}
-    gov = triage["audit_log"].get("governance_posture_excluded_from_code_tickets") or {}
-    sca_targets = gov.get("sca_targets_scanned") or []
-    total_acts = sum(len(s["activities"]) for s in subdomain_catalog)
-    verified_acts = sum(1 for s in subdomain_catalog for a in s["activities"] if a["compliant"])
+    lines = [
+        f"# OWASP DSOMM Automated Repository Assessment Export ({repo_name})",
+        f"# Generated: {today} | Overall Gated Maturity: {dsomm['Overall_Pct']}% ({dsomm['Overall_Level']})",
+        "metadata:",
+        f"  repository: \"{repo_name}\"",
+        f"  default_branch: \"{repo_controls.get('default_branch', 'main')}\"",
+        f"  audit_date: \"{today}\"",
+        f"  overall_maturity_pct: {dsomm['Overall_Pct']}",
+        f"  overall_maturity_level: \"{dsomm['Overall_Level']}\"",
+        "dimensions:",
+    ]
 
-    pdf.set_font("Helvetica", "B", 10.5)
-    pdf.set_text_color(20, 20, 20)
-    pdf.cell(0, 6.5, "1. General Repository Health & Tooling Posture", ln=True)
-    pdf.set_font("Helvetica", "", 8.3)
-    with pdf.table(col_widths=(56, 134), text_align=("LEFT", "LEFT"), line_height=4.8) as table:
-        rows = [
-            ("Overall Repo Maturity", f"{dsomm['Overall_Pct']}% ({dsomm['Overall_Level']}) - {trend['delta_str']}"),
-            ("DSOMM Activity Coverage", f"{verified_acts}/{total_acts} verified compliant ([OK]) | {total_acts - verified_acts} next-level gaps ([X])"),
-            ("Repository Guardrails", f"Branch Protection: {'Yes' if repo_controls.get('branch_protected') else 'No'} | PR Reviews: {'Yes' if repo_controls.get('require_pr_reviews') else 'No'} | Dependabot: {'Yes' if repo_controls.get('has_dependabot') else 'No'} | SECURITY.md: {'Yes' if repo_controls.get('has_security_policy') else 'No'}"),
-            ("Supply Chain & SLA Health", f"Scorecard: {gov.get('passed_checks', 0)}/{gov.get('total_checks', 0)} passed | SLA Breaches: {sla.get('sla_breached_total', 0)} | Lockfiles: {', '.join(sca_targets) or 'None'}"),
-        ]
-        for k, v in rows:
-            r = table.row()
-            r.cell(_pdf_safe(k))
-            r.cell(_pdf_safe(v))
+    by_dim: dict[str, list[dict[str, Any]]] = {}
+    for sub in subdomain_catalog:
+        by_dim.setdefault(sub["dimension"], []).append(sub)
 
-    pdf.ln(3)
-    pdf.set_font("Helvetica", "B", 10.5)
-    pdf.cell(0, 6.5, "2. OWASP DSOMM 8-Domain Maturity Heatmap (Levels 1-5)", ln=True)
-    pdf.image(str(heatmap_png), x=45, w=115)
-
-    # Page 2+: Sub-Dimension Matrix ([OK] Evidence + [X] Next-Level Requirements)
-    pdf.add_page()
-    pdf.set_font("Helvetica", "B", 12)
-    pdf.set_text_color(20, 45, 85)
-    pdf.cell(0, 7, "3. Covered DSOMM Sub-Dimensions ([OK] Evidence & [X] Next-Level Roadmap)", ln=True)
-    pdf.set_font("Helvetica", "", 7.3)
-    pdf.set_text_color(20, 20, 20)
-    with pdf.table(col_widths=(44, 52, 16, 78), text_align=("LEFT", "LEFT", "CENTER", "LEFT"), line_height=4.2) as table:
-        hdr = table.row()
-        for h in ("Dimension / Sub-Dim", "DSOMM Activity (Level)", "Status", "Evidence ([OK]) / Next-Level Requirement ([X])"):
-            hdr.cell(h)
-        for sub in subdomain_catalog:
+    for dim_name, subs in by_dim.items():
+        lines.append(f"  \"{dim_name}\":")
+        for sub in subs:
+            v_lvl = sub.get("verified_level", 0)
+            lines.append(f"    \"{sub['sub_dimension']}\":")
+            lines.append(f"      verified_level: \"{v_lvl}\"")
+            if sub.get("blocked_by_level") is not None:
+                lines.append(f"      blocked_by_level: {sub['blocked_by_level']}")
+            lines.append("      activities:")
             for act in sub["activities"]:
-                r = table.row()
-                r.cell(_pdf_safe(f"{sub['dimension']} > {sub['sub_dimension']}"))
-                r.cell(_pdf_safe(f"{act['activity']} (L{act['level']})"))
-                if act["compliant"]:
-                    r.cell("[OK]")
-                    held = f" (Credit held until L{act['blocked_by_level']} is met)" if act.get("credit_held") else ""
-                    detail = f"{act['evidence']}{held}"
-                elif act.get("na"):
-                    r.cell("N/A")
-                    detail = f"N/A: {act.get('na_reason', '')}"
-                else:
-                    r.cell("[X]")
-                    detail = f"Needed: {act['next_step']}"
-                r.cell(_pdf_safe(detail[:165]))
+                status_str = (
+                    "Implemented"
+                    if act["compliant"]
+                    else ("Not applicable" if act.get("na") else "Not implemented")
+                )
+                note = (
+                    act["evidence"]
+                    if act["compliant"]
+                    else (act.get("na_reason", "") if act.get("na") else act["next_step"])
+                ).replace('"', "'")
+                lines.append(f"        - activity: \"{act['activity']}\"")
+                lines.append(f"          level: {act['level']}")
+                lines.append(f"          status: \"{status_str}\"")
+                if act.get("credit_held"):
+                    lines.append("          credit_held: true")
+                lines.append(f"          evidence: \"{note}\"")
 
-    pdf.output(str(out_dir / "dsomm-repository-maturity-audit.pdf"))
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 if mcp:
@@ -2567,9 +2546,10 @@ def main() -> None:
         triage = correlate_and_prioritize(raw, gov)
         sla = _fetch_github_sla_metrics(args.repo_slug, args.gh_token)
         repo_controls = _inspect_repo_and_github_controls(repo_path, args.repo_slug, args.gh_token)
-        maturity = compute_dsomm_scores(triage, gov, sla)
+        baseline_maturity = compute_dsomm_scores(triage, gov, sla)
+        subdomain_catalog = build_dsomm_subdomain_catalog(args.repo_name, triage, baseline_maturity, gov, repo_controls)
+        maturity = compute_dsomm_scores(triage, gov, sla, subdomain_catalog)
         trend = _update_dsomm_history(hist_path, args.repo_name, triage, maturity, gov)
-        subdomain_catalog = build_dsomm_subdomain_catalog(args.repo_name, triage, maturity, gov, repo_controls)
 
         if args.prune_retired_tools and args.repo_slug and args.gh_token:
             active_tools = {f["tool"] for f in triage["findings"]} | {
@@ -2598,10 +2578,11 @@ def main() -> None:
 
         if args.mode == "dsomm-audit":
             (out_path / "dsomm-matrix-evidence.json").write_text(
-                json.dumps({"repository": args.repo_name, "repo_controls": repo_controls, "sub_dimensions": subdomain_catalog}, indent=2),
+                json.dumps({"repository": args.repo_name, "maturity": maturity, "repo_controls": repo_controls, "sub_dimensions": subdomain_catalog}, indent=2),
                 encoding="utf-8",
             )
-            generate_dsomm_audit_pdf(args.repo_name, triage, maturity, trend, subdomain_catalog, repo_controls, out_path)
+            generate_dsomm_import_yaml(args.repo_name, maturity, subdomain_catalog, repo_controls, out_path / "dsomm-import.yaml")
+            generate_dsomm_heatmap_png(args.repo_name, maturity, out_path)
         else:
             export_mcp_correlated_sarif(triage["findings"], out_path / "mcp-correlated.sarif")
             export_pretriaged_json(triage["findings"], out_path / "pretriaged-findings.json")
